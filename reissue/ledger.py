@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 
-from .model import Case, Rule, Verdict, day, decide, label
+from .model import INT64_MAX, INT64_MIN, Case, Range, Rule, Verdict, day, decide, label
 
 
 class Stale(RuntimeError):
@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS postings (
     PRIMARY KEY(kind, field, value, event_day, item)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS postings_item ON postings(item);
+CREATE TABLE IF NOT EXISTS num_postings (
+    kind TEXT, field TEXT, value INTEGER, event_day TEXT, item TEXT,
+    PRIMARY KEY(kind, field, value, event_day, item)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS num_postings_item ON num_postings(item);
 CREATE TABLE IF NOT EXISTS history (
     item TEXT, version INTEGER, revision INTEGER, event TEXT, owner TEXT, verdict TEXT,
     PRIMARY KEY(item, version)
@@ -75,13 +80,33 @@ def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def _encode_rule(rule: Rule) -> dict:
+    data = asdict(rule)
+    data["when"] = {
+        k: {"low": v.low, "high": v.high} if isinstance(v, Range) else v
+        for k, v in rule.when.items()
+    }
+    return data
+
+
+def _decode_rule(data: dict) -> Rule:
+    when = {
+        k: Range(v["low"], v["high"]) if isinstance(v, dict) else v
+        for k, v in data["when"].items()
+    }
+    return Rule(**{**data, "when": when})
+
+
 def _policy(rules):
     # Copy the mappings too, so the blob and the objects evaluated agree.
     by_key = {}
     for rule in rules:
         if rule.key in by_key:
             raise ValueError(f"duplicate rule {rule.key}")
-        by_key[rule.key] = Rule(**asdict(rule))
+        by_key[rule.key] = Rule(
+            rule.key, rule.kind, rule.outcome, dict(rule.when),
+            rule.start, rule.end, rule.priority, rule.since, rule.until,
+        )
     return tuple(by_key[k] for k in sorted(by_key))
 
 
@@ -94,17 +119,78 @@ def _proposal(row, facts=None):
     return Proposal(case, verdict, row["version"], bool(row["closed"]))
 
 
+def _range_symmetric_diff(a: Range, b: Range) -> tuple[Range, ...] | None:
+    """When two integer intervals overlap, return the 1-2 disjoint intervals where membership changed."""
+    a_lo = INT64_MIN if a.low is None else a.low
+    b_lo = INT64_MIN if b.low is None else b.low
+    a_hi = INT64_MAX if a.high is None else a.high
+    b_hi = INT64_MAX if b.high is None else b.high
+    if a_lo == b_lo and a_hi == b_hi:
+        return ()
+    if a_lo > b_hi or b_lo > a_hi:
+        return None
+    parts = []
+    if a_lo != b_lo:
+        parts.append(Range(min(a_lo, b_lo), max(a_lo, b_lo) - 1))
+    if a_hi != b_hi:
+        parts.append(Range(min(a_hi, b_hi) + 1, max(a_hi, b_hi)))
+    return tuple(parts)
+
+
 def _delta(old, new, before, after):
     # Treat a move or an edit as a retraction and an insertion. A clock tick
-    # can produce the same delta with no change in the source files.
+    # can produce the same delta with no change in the source files. When only
+    # one numeric range shifted while overlapping, scan only the changed band.
     past = {r.key: r for r in old if r.active(before)}
     future = {r.key: r for r in new if r.active(after)}
     for key in sorted(past.keys() | future.keys()):
-        if past.get(key) != future.get(key):
-            if key in past:
-                yield past[key]
-            if key in future:
-                yield future[key]
+        r_old, r_new = past.get(key), future.get(key)
+        if r_old == r_new:
+            continue
+        if (
+            r_old is not None
+            and r_new is not None
+            and (r_old.kind, r_old.outcome, r_old.priority, r_old.start, r_old.end)
+            == (r_new.kind, r_new.outcome, r_new.priority, r_new.start, r_new.end)
+            and r_old.when.keys() == r_new.when.keys()
+        ):
+            changed = [k for k in r_old.when if r_old.when[k] != r_new.when[k]]
+            if len(changed) == 1:
+                f = changed[0]
+                a, b = r_old.when[f], r_new.when[f]
+                if isinstance(a, Range) and isinstance(b, Range):
+                    diff = _range_symmetric_diff(a, b)
+                    if diff is not None:
+                        for sub in diff:
+                            yield replace(r_new, when={**r_new.when, f: sub})
+                        continue
+        if r_old is not None:
+            yield r_old
+        if r_new is not None:
+            yield r_new
+
+
+def _possible(facts: dict, when: dict) -> bool:
+    for k, cond in when.items():
+        if k not in facts:
+            continue
+        val = facts[k]
+        if isinstance(cond, Range):
+            if type(val) is int and not cond.contains(val):
+                return False
+        else:
+            if type(val) is str and val != cond:
+                return False
+    return True
+
+
+def _range_clause(cond: Range, prefix: str = ""):
+    col = f"{prefix}value"
+    if cond.low is not None and cond.high is not None:
+        return f"{col} BETWEEN ? AND ?", (cond.low, cond.high)
+    if cond.low is not None:
+        return f"{col} >= ?", (cond.low,)
+    return f"{col} <= ?", (cond.high,)
 
 
 class Ledger:
@@ -152,7 +238,7 @@ class Ledger:
         ).fetchone()
         if row is None:
             raise KeyError(revision)
-        return tuple(Rule(**r) for r in json.loads(row["rules"]))
+        return tuple(_decode_rule(r) for r in json.loads(row["rules"]))
 
     def get(self, key):
         row = self._db.execute("SELECT * FROM work WHERE key=?", (label(key),)).fetchone()
@@ -174,17 +260,28 @@ class Ledger:
 
     def _index(self, case, shape):
         self._db.execute("INSERT OR IGNORE INTO fields VALUES (?,?)", (case.kind, shape))
-        self._db.executemany("INSERT INTO postings VALUES (?,?,?,?,?)", (
-            (case.kind, k, v, case.on, case.key) for k, v in case.facts.items()
-        ))
+        str_rows = []
+        num_rows = []
+        for k, v in case.facts.items():
+            if type(v) is int:
+                num_rows.append((case.kind, k, v, case.on, case.key))
+            else:
+                str_rows.append((case.kind, k, v, case.on, case.key))
+        if str_rows:
+            self._db.executemany("INSERT INTO postings VALUES (?,?,?,?,?)", str_rows)
+        if num_rows:
+            self._db.executemany("INSERT INTO num_postings VALUES (?,?,?,?,?)", num_rows)
 
     def _save(self, case, verdict, epoch, revision, event):
         v = _json(asdict(verdict))
         if event in ("initial", "added", "facts"):
-            shape = _json(sorted(case.facts))
+            # Tag integer keys with a leading NUL (forbidden in label()) so string and
+            # integer fact shapes never collide and mismatched types still route to review.
+            shape = _json(sorted(f"\0{k}" if type(val) is int else k for k, val in case.facts.items()))
             values = (case.kind, case.on, shape, _json(case.facts), case.owner, epoch, v, case.key)
             if event == "facts":
                 self._db.execute("DELETE FROM postings WHERE item=?", (case.key,))
+                self._db.execute("DELETE FROM num_postings WHERE item=?", (case.key,))
                 self._db.execute("""UPDATE work SET kind=?,event_day=?,shape=?,facts=?,
                                     owner=?,version=?,verdict=? WHERE key=?""", values)
             else:
@@ -197,6 +294,7 @@ class Ledger:
                              (case.owner, epoch, v, event == "finished", case.key))
             if event == "finished":
                 self._db.execute("DELETE FROM postings WHERE item=?", (case.key,))
+                self._db.execute("DELETE FROM num_postings WHERE item=?", (case.key,))
         self._db.execute("INSERT INTO history VALUES (?,?,?,?,?,?)",
                          (case.key, epoch, revision, event, case.owner, v))
 
@@ -207,7 +305,7 @@ class Ledger:
                 raise ValueError("ledger already initialized")
             self._db.execute("INSERT INTO state VALUES (1,?,1,1)", (uuid.uuid4().hex,))
             self._db.execute("INSERT INTO policies VALUES (1,?,?,?)",
-                             (day(today), _json([asdict(r) for r in policy]), "initial"))
+                             (day(today), _json([_encode_rule(r) for r in policy]), "initial"))
             for case in cases:
                 self._save(case, decide(case, policy, today), 1, 1, "initial")
 
@@ -225,26 +323,48 @@ class Ledger:
             yield from self._db.execute("""SELECT * FROM work WHERE closed=0 AND kind=?
                 AND event_day BETWEEN ? AND ?""", bounds)
             return
-        # Price each index probe before fetching whole cases. Missing values
-        # matter just as much as positive matches when choosing an index.
+        # Price each index probe before fetching whole cases. Missing or wrong-type
+        # values matter just as much as positive matches when choosing an index.
         shapes = [(shape, set(json.loads(shape))) for (shape,) in
                   self._db.execute("SELECT shape FROM fields WHERE kind=?", (rule.kind,))]
 
         def cost(field):
-            known = self._db.execute("""SELECT count(*) FROM postings
-                WHERE kind=? AND field=? AND value=? AND event_day BETWEEN ? AND ?""",
-                (rule.kind, field, rule.when[field], rule.start, rule.end)).fetchone()[0]
+            cond = rule.when[field]
+            if isinstance(cond, Range):
+                clause, vals = _range_clause(cond)
+                known = self._db.execute(
+                    f"""SELECT count(*) FROM num_postings
+                        WHERE kind=? AND field=? AND {clause} AND event_day BETWEEN ? AND ?""",
+                    (rule.kind, field, *vals, rule.start, rule.end),
+                ).fetchone()[0]
+                shape_key = f"\0{field}"
+            else:
+                known = self._db.execute("""SELECT count(*) FROM postings
+                    WHERE kind=? AND field=? AND value=? AND event_day BETWEEN ? AND ?""",
+                    (rule.kind, field, cond, rule.start, rule.end)).fetchone()[0]
+                shape_key = field
             return known + sum(self._db.execute("""SELECT count(*) FROM work WHERE closed=0
                 AND kind=? AND shape=? AND event_day BETWEEN ? AND ?""",
                 (rule.kind, shape, rule.start, rule.end)).fetchone()[0]
-                for shape, keys in shapes if field not in keys)
+                for shape, keys in shapes if shape_key not in keys)
 
         field = min(rule.when, key=cost) if len(rule.when) > 1 else next(iter(rule.when))
-        yield from self._db.execute("""SELECT w.* FROM postings p JOIN work w ON w.key=p.item
-            WHERE p.kind=? AND p.field=? AND p.value=? AND p.event_day BETWEEN ? AND ?""",
-            (rule.kind, field, rule.when[field], rule.start, rule.end))
+        cond = rule.when[field]
+        if isinstance(cond, Range):
+            clause, vals = _range_clause(cond, "p.")
+            yield from self._db.execute(
+                f"""SELECT w.* FROM num_postings p JOIN work w ON w.key=p.item
+                    WHERE p.kind=? AND p.field=? AND {clause} AND p.event_day BETWEEN ? AND ?""",
+                (rule.kind, field, *vals, rule.start, rule.end),
+            )
+            shape_key = f"\0{field}"
+        else:
+            yield from self._db.execute("""SELECT w.* FROM postings p JOIN work w ON w.key=p.item
+                WHERE p.kind=? AND p.field=? AND p.value=? AND p.event_day BETWEEN ? AND ?""",
+                (rule.kind, field, cond, rule.start, rule.end))
+            shape_key = field
         for shape, keys in shapes:
-            if field not in keys:
+            if shape_key not in keys:
                 yield from self._db.execute("""SELECT * FROM work WHERE closed=0 AND kind=?
                     AND shape=? AND event_day BETWEEN ? AND ?""", (rule.kind, shape, rule.start, rule.end))
 
@@ -255,7 +375,7 @@ class Ledger:
                 if row["key"] in seen:
                     continue
                 facts = json.loads(row["facts"])
-                if all(facts.get(k, v) == v for k, v in rule.when.items()):
+                if _possible(facts, rule.when):
                     seen.add(row["key"])
                     yield _proposal(row, facts)
 
@@ -286,7 +406,7 @@ class Ledger:
 
     def _compile(self, rules, today, *, approval=None):
         policy = _policy(rules)
-        blob = _json([asdict(r) for r in policy])
+        blob = _json([_encode_rule(r) for r in policy])
         with self._transaction(write=approval is not None):
             state = self._state()
             target = state["today"] if today is None else day(today)

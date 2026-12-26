@@ -4,11 +4,13 @@ import json
 import re
 from pathlib import Path
 
-from .model import Rule, label
+from .model import Range, Rule, label
 
 
 _WORD = r"\w+(?:[.-]\w+)*"
+_INT = r"-?[0-9]+"
 _DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_COND = re.compile(rf"(?P<key>{_WORD})(?:(?P<eq>=)(?P<val>{_WORD})|\s*(?P<op>>=|<=|>|<)\s*(?P<num>{_INT}))")
 _SENTENCE = re.compile(
     rf"(?P<key>{_WORD}): For (?P<kind>{_WORD})"
     rf"(?: on (?P<start>{_DAY})(?: through (?P<end>{_DAY}))?)?"
@@ -22,13 +24,35 @@ _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 def _facts(parts):
     when = {}
+    bounds: dict[str, list[int | None]] = {}
     for condition in parts:
-        if not re.fullmatch(rf"{_WORD}={_WORD}", condition):
-            raise ValueError(f"expected a field=value condition, got {condition!r}")
-        key, value = condition.split("=")
+        match = _COND.fullmatch(condition)
+        if not match:
+            raise ValueError(
+                f"expected a field=value or integer comparison condition, got {condition!r}"
+            )
+        key = match["key"]
+        if match["eq"] is not None:
+            if key in when or key in bounds:
+                raise ValueError(f"duplicate condition for {key!r}")
+            when[key] = match["val"]
+            continue
         if key in when:
             raise ValueError(f"duplicate condition for {key!r}")
-        when[key] = value
+        op = match["op"]
+        num = int(match["num"])
+        low, high = bounds.get(key, [None, None])
+        if op in (">=", ">"):
+            if low is not None:
+                raise ValueError(f"duplicate lower bound for {key!r}")
+            low = num if op == ">=" else num + 1
+        else:
+            if high is not None:
+                raise ValueError(f"duplicate upper bound for {key!r}")
+            high = num if op == "<=" else num - 1
+        bounds[key] = [low, high]
+    for key, (low, high) in bounds.items():
+        when[key] = Range(low, high)
     return dict(sorted(when.items()))
 
 
