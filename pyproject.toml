@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reissue"
+version = "0.1.0"
+description = "Preview and repair unfinished decisions when a policy changes"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+reissue = "reissue.cli:main"
+
+[tool.setuptools]
+packages = ["reissue"]
