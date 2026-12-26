@@ -98,6 +98,42 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.approve(rules, db.preview(rules).token, by=" ")
 
+    def test_unrelated_work_can_finish_during_review(self):
+        db = self.db
+        rules = [BASE, STORM]
+        plan = db.preview(rules)
+        db.finish("ny", 1)
+        db.add(order("miami", "MIA"))
+        self.assertEqual(plan, db.approve(rules, plan.token, by="ops"))
+        self.assertTrue(db.get("ny").closed)
+        self.assertEqual("refund", db.get("chi").verdict.outcome)
+
+    def test_revised_balance_invalidates_review_even_if_outcome_unchanged(self):
+        db = self.db
+        rules = [BASE, STORM]
+        plan = db.preview(rules)
+        db.revise(order("chi", cents="1134"), 1)
+        self.assertNotEqual(plan.token, db.preview(rules).token)
+        with self.assertRaises(Stale):
+            db.approve(rules, plan.token, by="ops")
+        self.assertEqual(1, db.revision)
+
+    def test_missing_selective_field_and_wholly_unknown_scope(self):
+        db = self.db
+        db.add(order("basic", fare="basic"))
+        db.add(order("other", fare="flex"))
+        db.add(order("unknown", None, fare="basic"))
+        rule = replace(STORM, when={"fare": "basic", "origin": "ORD"})
+        plan = publish(db, [BASE, rule])
+        self.assertEqual(["?", "basic", "chi", "unknown"], [c.key for c in plan.changes])
+        self.assertEqual("refund", db.get("basic").verdict.outcome)
+        self.assertEqual(("origin",), db.get("unknown").verdict.missing)
+        self.assertEqual(("fare", "origin"), db.get("?").verdict.missing)
+        plan = publish(db, [BASE, replace(rule, when={"unknown_field": "x", "fare": "basic"})])
+        self.assertEqual(5, plan.candidates)
+        self.assertEqual("review", db.get("basic").verdict.outcome)
+        self.assertEqual("credit", db.get("other").verdict.outcome)
+
     def test_transfer_fact_repair_and_idempotent_finish(self):
         db = self.db
         p = db.transfer("chi", 1, "agent-b")

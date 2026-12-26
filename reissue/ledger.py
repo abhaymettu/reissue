@@ -33,6 +33,7 @@ class Change:
     before: Verdict
     after: Verdict
     effect: str
+    version: int
 
 
 @dataclass(frozen=True)
@@ -84,8 +85,10 @@ def _policy(rules):
     return tuple(by_key[k] for k in sorted(by_key))
 
 
-def _proposal(row):
-    case = Case(row["key"], row["kind"], row["event_day"], json.loads(row["facts"]), row["owner"])
+def _proposal(row, facts=None):
+    if facts is None:
+        facts = json.loads(row["facts"])
+    case = Case(row["key"], row["kind"], row["event_day"], facts, row["owner"])
     v = json.loads(row["verdict"])
     verdict = Verdict(v["outcome"], v["reason"], tuple(v["rules"]), tuple(v["missing"]))
     return Proposal(case, verdict, row["version"], bool(row["closed"]))
@@ -222,14 +225,26 @@ class Ledger:
             yield from self._db.execute("""SELECT * FROM work WHERE closed=0 AND kind=?
                 AND event_day BETWEEN ? AND ?""", bounds)
             return
-        # Probe the first condition. Cases *missing* that field must also
-        # participate, or incomplete tickets would silently keep old permits.
-        field = min(rule.when)
+        # Price each index probe before fetching whole cases. Missing values
+        # matter just as much as positive matches when choosing an index.
+        shapes = [(shape, set(json.loads(shape))) for (shape,) in
+                  self._db.execute("SELECT shape FROM fields WHERE kind=?", (rule.kind,))]
+
+        def cost(field):
+            known = self._db.execute("""SELECT count(*) FROM postings
+                WHERE kind=? AND field=? AND value=? AND event_day BETWEEN ? AND ?""",
+                (rule.kind, field, rule.when[field], rule.start, rule.end)).fetchone()[0]
+            return known + sum(self._db.execute("""SELECT count(*) FROM work WHERE closed=0
+                AND kind=? AND shape=? AND event_day BETWEEN ? AND ?""",
+                (rule.kind, shape, rule.start, rule.end)).fetchone()[0]
+                for shape, keys in shapes if field not in keys)
+
+        field = min(rule.when, key=cost) if len(rule.when) > 1 else next(iter(rule.when))
         yield from self._db.execute("""SELECT w.* FROM postings p JOIN work w ON w.key=p.item
             WHERE p.kind=? AND p.field=? AND p.value=? AND p.event_day BETWEEN ? AND ?""",
             (rule.kind, field, rule.when[field], rule.start, rule.end))
-        for (shape,) in self._db.execute("SELECT shape FROM fields WHERE kind=?", (rule.kind,)):
-            if field not in json.loads(shape):
+        for shape, keys in shapes:
+            if field not in keys:
                 yield from self._db.execute("""SELECT * FROM work WHERE closed=0 AND kind=?
                     AND shape=? AND event_day BETWEEN ? AND ?""", (rule.kind, shape, rule.start, rule.end))
 
@@ -239,11 +254,10 @@ class Ledger:
             for row in self._matches(rule):
                 if row["key"] in seen:
                     continue
-                case = _proposal(row)
-                facts = case.case.facts
+                facts = json.loads(row["facts"])
                 if all(facts.get(k, v) == v for k, v in rule.when.items()):
                     seen.add(row["key"])
-                    yield case
+                    yield _proposal(row, facts)
 
     def _plan(self, policy, today, state, blob):
         old = self.rules(state["revision"])
@@ -259,16 +273,16 @@ class Ledger:
                 effect = "evidence"
             else:
                 effect = "review" if new.outcome == "review" else "repair"
-            changes.append(Change(p.case.key, p.case.owner, p.verdict, new, effect))
-        # This is an optimistic concurrency check, not a credential. Bind
-        # the actual proposed changes as well as the two snapshots.
+            changes.append(Change(p.case.key, p.case.owner, p.verdict, new, effect, p.version))
+        # Compare the decision being approved. An unrelated case may finish
+        # during review. A change to an affected case, even just its balance,
+        # must invalidate the review. Approval recomputes this under lock.
         changes.sort(key=lambda c: c.key)
-        digest = sha256()
-        digest.update(_json([state["identity"], state["epoch"], today, blob]).encode())
-        for c in changes:
-            digest.update(_json([c.key, c.owner, c.before.outcome, c.after.outcome, c.after.reason,
-                                 c.after.rules, c.after.missing, c.effect]).encode())
-        return Preview(digest.hexdigest(), count, tuple(changes))
+        snapshot = [state["identity"], state["revision"], today, blob, [
+            (c.key, c.version, c.owner, c.before.outcome, c.after.outcome, c.after.reason,
+             c.after.rules, c.after.missing, c.effect) for c in changes
+        ]]
+        return Preview(sha256(_json(snapshot).encode()).hexdigest(), count, tuple(changes))
 
     def _compile(self, rules, today, *, approval=None):
         policy = _policy(rules)
@@ -289,8 +303,9 @@ class Ledger:
             revision = state["revision"] + 1
             epoch = state["epoch"] + 1
             self._db.execute("INSERT INTO policies VALUES (?,?,?,?)", (revision, target, blob, reviewer))
+            encoded = {v: _json(asdict(v)) for v in {c.after for c in plan.changes}}
             self._db.executemany("UPDATE work SET verdict=?, version=? WHERE key=?", (
-                (_json(asdict(c.after)), epoch, c.key) for c in plan.changes
+                (encoded[c.after], epoch, c.key) for c in plan.changes
             ))
             self._db.executemany("""INSERT INTO history
                 SELECT key, version, ?, ?, owner, verdict FROM work WHERE key=?""", (
