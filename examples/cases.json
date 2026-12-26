@@ -1,0 +1,6 @@
+[
+  {"key":"ORD-7","kind":"cancellation","on":"2026-12-26","facts":{"origin":"ORD"},"owner":"desk"},
+  {"key":"JFK-5","kind":"cancellation","on":"2026-12-26","facts":{"origin":"JFK"},"owner":"desk"},
+  {"key":"TBD-2","kind":"cancellation","on":"2026-12-26","facts":{},"owner":"email"},
+  {"key":"ORD-4","kind":"cancellation","on":"2026-12-26","facts":{"origin":"ORD"},"owner":"email"}
+]
