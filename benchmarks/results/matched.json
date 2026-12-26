@@ -1,0 +1,192 @@
+{
+  "cases": 10000,
+  "rounds": 4,
+  "first": [
+    "selected",
+    "scan",
+    "selected",
+    "scan"
+  ],
+  "timing": "median",
+  "parity": true,
+  "setup": {
+    "evaluations": {
+      "selected": 10000,
+      "scan": 10000
+    },
+    "wall_ms": {
+      "selected": 418.8426,
+      "scan": 420.0862
+    },
+    "cpu_ms": {
+      "selected": 410.0,
+      "scan": 410.0
+    }
+  },
+  "steps": {
+    "insert_waiver": {
+      "changes": 136,
+      "evaluations": {
+        "selected": 272,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 7.7915,
+        "scan": 267.4237
+      },
+      "cpu_ms": {
+        "selected": 5.0,
+        "scan": 265.0
+      }
+    },
+    "move_waiver": {
+      "changes": 214,
+      "evaluations": {
+        "selected": 560,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 15.5705,
+        "scan": 286.984
+      },
+      "cpu_ms": {
+        "selected": 15.0,
+        "scan": 280.0
+      }
+    },
+    "retail_exception": {
+      "changes": 128,
+      "evaluations": {
+        "selected": 256,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 7.8348,
+        "scan": 285.0214
+      },
+      "cpu_ms": {
+        "selected": 10.0,
+        "scan": 285.0
+      }
+    },
+    "corroborate": {
+      "changes": 128,
+      "evaluations": {
+        "selected": 256,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 9.4627,
+        "scan": 294.3658
+      },
+      "cpu_ms": {
+        "selected": 10.0,
+        "scan": 280.0
+      }
+    },
+    "conflict": {
+      "changes": 128,
+      "evaluations": {
+        "selected": 256,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 10.9026,
+        "scan": 291.0469
+      },
+      "cpu_ms": {
+        "selected": 10.0,
+        "scan": 290.0
+      }
+    },
+    "remove_exceptions": {
+      "changes": 128,
+      "evaluations": {
+        "selected": 256,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 9.2381,
+        "scan": 287.3244
+      },
+      "cpu_ms": {
+        "selected": 10.0,
+        "scan": 280.0
+      }
+    },
+    "expire_waiver": {
+      "changes": 210,
+      "evaluations": {
+        "selected": 420,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 11.5602,
+        "scan": 266.8706
+      },
+      "cpu_ms": {
+        "selected": 10.0,
+        "scan": 265.0
+      }
+    },
+    "broad": {
+      "changes": 10000,
+      "evaluations": {
+        "selected": 20000,
+        "scan": 20000
+      },
+      "wall_ms": {
+        "selected": 510.6673,
+        "scan": 451.4347
+      },
+      "cpu_ms": {
+        "selected": 495.0,
+        "scan": 445.0
+      }
+    }
+  },
+  "totals": {
+    "sparse": {
+      "evaluations": {
+        "selected": 2276,
+        "scan": 140000
+      },
+      "wall_ms": {
+        "selected": 71.8578,
+        "scan": 1966.4792
+      },
+      "cpu_ms": {
+        "selected": 70.0,
+        "scan": 1930.0
+      }
+    },
+    "all": {
+      "evaluations": {
+        "selected": 22276,
+        "scan": 160000
+      },
+      "wall_ms": {
+        "selected": 591.0047,
+        "scan": 2422.496
+      },
+      "cpu_ms": {
+        "selected": 565.0,
+        "scan": 2375.0
+      }
+    },
+    "setup_and_all": {
+      "evaluations": {
+        "selected": 32276,
+        "scan": 170000
+      },
+      "wall_ms": {
+        "selected": 1009.8144,
+        "scan": 2858.0067
+      },
+      "cpu_ms": {
+        "selected": 985.0,
+        "scan": 2810.0
+      }
+    }
+  }
+}

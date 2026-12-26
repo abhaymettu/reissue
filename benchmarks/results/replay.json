@@ -1,0 +1,316 @@
+{
+  "cases": 10000,
+  "rounds": 3,
+  "model_calls": 0,
+  "timing": "median",
+  "setup": {
+    "wall_ms": {
+      "full": 18.2901,
+      "indexed": 33.4299,
+      "reissue_load": 496.2885
+    },
+    "cpu_ms": {
+      "full": 20.0,
+      "indexed": 30.0,
+      "reissue_load": 470.0
+    }
+  },
+  "steps": {
+    "insert_waiver": {
+      "wall_ms": {
+        "full": 31.8751,
+        "indexed": 3.2848,
+        "preview": 7.7056,
+        "approve": 8.1659,
+        "reissue": 15.9507
+      },
+      "cpu_ms": {
+        "full": 30.0,
+        "indexed": 0.0,
+        "preview": 10.0,
+        "approve": 10.0,
+        "reissue": 20.0
+      },
+      "parity": true,
+      "repair": 70,
+      "review": 66,
+      "evidence": 0,
+      "outcome_changes": 136,
+      "owners": {
+        "agent-1": 68,
+        "agent-2": 68
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 136,
+        "preview": 136,
+        "approve": 136
+      },
+      "unchanged_candidates": {
+        "full": 9864,
+        "indexed": 0,
+        "preview": 0,
+        "approve": 0
+      }
+    },
+    "move_waiver": {
+      "wall_ms": {
+        "full": 26.0473,
+        "indexed": 2.0475,
+        "preview": 10.2849,
+        "approve": 13.3189,
+        "reissue": 23.7013
+      },
+      "cpu_ms": {
+        "full": 30.0,
+        "indexed": 0.0,
+        "preview": 10.0,
+        "approve": 10.0,
+        "reissue": 20.0
+      },
+      "parity": true,
+      "repair": 176,
+      "review": 38,
+      "evidence": 0,
+      "outcome_changes": 214,
+      "owners": {
+        "agent-1": 107,
+        "agent-2": 107
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 280,
+        "preview": 280,
+        "approve": 280
+      },
+      "unchanged_candidates": {
+        "full": 9786,
+        "indexed": 66,
+        "preview": 66,
+        "approve": 66
+      }
+    },
+    "retail_exception": {
+      "wall_ms": {
+        "full": 31.3805,
+        "indexed": 0.7674,
+        "preview": 5.1749,
+        "approve": 4.9061,
+        "reissue": 10.1584
+      },
+      "cpu_ms": {
+        "full": 30.0,
+        "indexed": 0.0,
+        "preview": 0.0,
+        "approve": 10.0,
+        "reissue": 10.0
+      },
+      "parity": true,
+      "repair": 128,
+      "review": 0,
+      "evidence": 0,
+      "outcome_changes": 128,
+      "owners": {
+        "agent-1": 64,
+        "agent-2": 64
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 128,
+        "preview": 128,
+        "approve": 128
+      },
+      "unchanged_candidates": {
+        "full": 9872,
+        "indexed": 0,
+        "preview": 0,
+        "approve": 0
+      }
+    },
+    "corroborate": {
+      "wall_ms": {
+        "full": 30.2749,
+        "indexed": 0.7502,
+        "preview": 4.9948,
+        "approve": 6.2136,
+        "reissue": 11.2747
+      },
+      "cpu_ms": {
+        "full": 30.0,
+        "indexed": 0.0,
+        "preview": 0.0,
+        "approve": 10.0,
+        "reissue": 10.0
+      },
+      "parity": true,
+      "repair": 0,
+      "review": 0,
+      "evidence": 128,
+      "outcome_changes": 0,
+      "owners": {
+        "agent-1": 64,
+        "agent-2": 64
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 128,
+        "preview": 128,
+        "approve": 128
+      },
+      "unchanged_candidates": {
+        "full": 9872,
+        "indexed": 0,
+        "preview": 0,
+        "approve": 0
+      }
+    },
+    "conflict": {
+      "wall_ms": {
+        "full": 30.075,
+        "indexed": 0.9057,
+        "preview": 6.3959,
+        "approve": 6.6239,
+        "reissue": 13.1105
+      },
+      "cpu_ms": {
+        "full": 30.0,
+        "indexed": 0.0,
+        "preview": 10.0,
+        "approve": 0.0,
+        "reissue": 10.0
+      },
+      "parity": true,
+      "repair": 0,
+      "review": 128,
+      "evidence": 0,
+      "outcome_changes": 128,
+      "owners": {
+        "agent-1": 64,
+        "agent-2": 64
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 128,
+        "preview": 128,
+        "approve": 128
+      },
+      "unchanged_candidates": {
+        "full": 9872,
+        "indexed": 0,
+        "preview": 0,
+        "approve": 0
+      }
+    },
+    "remove_exceptions": {
+      "wall_ms": {
+        "full": 25.8131,
+        "indexed": 0.6255,
+        "preview": 4.4468,
+        "approve": 5.2216,
+        "reissue": 9.8214
+      },
+      "cpu_ms": {
+        "full": 30.0,
+        "indexed": 0.0,
+        "preview": 0.0,
+        "approve": 10.0,
+        "reissue": 10.0
+      },
+      "parity": true,
+      "repair": 128,
+      "review": 0,
+      "evidence": 0,
+      "outcome_changes": 128,
+      "owners": {
+        "agent-1": 64,
+        "agent-2": 64
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 128,
+        "preview": 128,
+        "approve": 128
+      },
+      "unchanged_candidates": {
+        "full": 9872,
+        "indexed": 0,
+        "preview": 0,
+        "approve": 0
+      }
+    },
+    "expire_waiver": {
+      "wall_ms": {
+        "full": 21.1075,
+        "indexed": 1.0637,
+        "preview": 5.1313,
+        "approve": 6.9439,
+        "reissue": 12.4492
+      },
+      "cpu_ms": {
+        "full": 20.0,
+        "indexed": 0.0,
+        "preview": 10.0,
+        "approve": 10.0,
+        "reissue": 10.0
+      },
+      "parity": true,
+      "repair": 210,
+      "review": 0,
+      "evidence": 0,
+      "outcome_changes": 210,
+      "owners": {
+        "agent-1": 105,
+        "agent-2": 105
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 210,
+        "preview": 210,
+        "approve": 210
+      },
+      "unchanged_candidates": {
+        "full": 9790,
+        "indexed": 0,
+        "preview": 0,
+        "approve": 0
+      }
+    },
+    "broad": {
+      "wall_ms": {
+        "full": 24.6702,
+        "indexed": 41.293,
+        "preview": 200.2331,
+        "approve": 335.8809,
+        "reissue": 536.1898
+      },
+      "cpu_ms": {
+        "full": 30.0,
+        "indexed": 40.0,
+        "preview": 200.0,
+        "approve": 320.0,
+        "reissue": 520.0
+      },
+      "parity": true,
+      "repair": 10000,
+      "review": 0,
+      "evidence": 0,
+      "outcome_changes": 10000,
+      "owners": {
+        "agent-1": 5000,
+        "agent-2": 5000
+      },
+      "candidates": {
+        "full": 10000,
+        "indexed": 10000,
+        "preview": 10000,
+        "approve": 10000
+      },
+      "unchanged_candidates": {
+        "full": 0,
+        "indexed": 0,
+        "preview": 0,
+        "approve": 0
+      }
+    }
+  }
+}
