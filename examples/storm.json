@@ -1,0 +1,33 @@
+{
+  "object": "list",
+  "results": [
+    {
+      "object": "page",
+      "id": "ebfd62d0-160a-4ff3-873c-c778b1d6d429",
+      "properties": {
+        "Key": {"type": "title", "title": [{"type": "text", "plain_text": "fare"}]},
+        "Kind": {"type": "select", "select": {"name": "cancellation"}},
+        "Outcome": {"type": "select", "select": {"name": "credit"}},
+        "Conditions": {"type": "multi_select", "multi_select": []},
+        "Case dates": {"type": "date", "date": null},
+        "Active dates": {"type": "date", "date": null},
+        "Priority": {"type": "number", "number": 0}
+      }
+    },
+    {
+      "object": "page",
+      "id": "8f1fe71d-c30e-44c5-a4f9-f22dce06f879",
+      "properties": {
+        "Key": {"type": "title", "title": [{"type": "text", "plain_text": "storm"}]},
+        "Kind": {"type": "select", "select": {"name": "cancellation"}},
+        "Outcome": {"type": "select", "select": {"name": "refund"}},
+        "Conditions": {"type": "multi_select", "multi_select": [{"name": "origin=ORD"}]},
+        "Case dates": {"type": "date", "date": {"start": "2026-12-26", "end": null}},
+        "Active dates": {"type": "date", "date": null},
+        "Priority": {"type": "number", "number": 10}
+      }
+    }
+  ],
+  "has_more": false,
+  "next_cursor": null
+}
