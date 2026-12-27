@@ -115,7 +115,7 @@ def _contains_tracked_proxy(val: Any, _seen: set[int] | None = None) -> bool:
 
 
 def _strict_eq(a: Any, b: Any) -> bool:
-    """Recursive type-and-value equality so 1 != True, 0.0 != -0.0, 1 != 1.0, and 'DE' != StrEnum('DE')."""
+    """Strict structural & representation equality; fails closed on opaque types when `a is not b`."""
     if a is b:
         return True
     if a is _MISSING or b is _MISSING:
@@ -125,11 +125,9 @@ def _strict_eq(a: Any, b: Any) -> bool:
         return False
     if ta is float:
         return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
-    if ta in _PRIMITIVE_EQ_TYPES:
+    if ta in _IMMUTABLE_SCALARS:
         return a == b
     if isinstance(a, (tuple, list)):
-        return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
-    if isinstance(a, MappingView):
         return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
     if ta is set or ta is frozenset:
         if len(a) != len(b):
@@ -146,6 +144,8 @@ def _strict_eq(a: Any, b: Any) -> bool:
     kind = _KIND_CACHE.get(ta)
     if kind is None:
         kind = _type_kind(ta)
+    if kind == 3:
+        return _raw_str(a) == _raw_str(b)
     if kind == 1:
         return all(_strict_eq(getattr(a, f), getattr(b, f)) for f in _DC_FIELDS[ta])
     if kind == 2:
@@ -156,7 +156,9 @@ def _strict_eq(a: Any, b: Any) -> bool:
             _strict_eq(ka, kb) and _strict_eq(va, vb)
             for (ka, va), (kb, vb) in zip(a.items(), b.items())
         )
-    return a == b
+    # Fail closed for distinct objects whose custom __eq__ or attributes can hide observable state
+    # (e.g. Decimal scale, timezone-aware datetime, MappingView.mapping).
+    return False
 
 
 def facts_from(
@@ -998,17 +1000,15 @@ class Adapter:
                 raise ValueError(
                     f"record type {spec.record_type.__name__!r} is already registered under kind {old_type_spec.kind!r}"
                 )
-            if old_kind_spec is not None and old_kind_spec.record_type is not spec.record_type:
-                self._by_type.pop(old_kind_spec.record_type, None)
-                # Drop attachments of the replaced record type so stale types cannot enter the new pipeline.
+            if old_kind_spec is not None:
+                if old_kind_spec.record_type is not spec.record_type:
+                    self._by_type.pop(old_kind_spec.record_type, None)
+                # Drop all attachments and pinned signatures for the replaced kind so
+                # callers must explicitly re-attach verified records after replacing a binding.
                 for k, rec in list(self._records.items()):
-                    if type(rec) is old_kind_spec.record_type:
+                    if type(rec) is old_kind_spec.record_type or type(rec) is spec.record_type:
                         self._records.pop(k, None)
                         self._record_sig.pop(k, None)
-            # Invalidate cached signatures for this kind so revised derived_facts/exclude re-verify.
-            for k, rec in list(self._records.items()):
-                if type(rec) is spec.record_type:
-                    self._record_sig.pop(k, None)
         self._by_kind[spec.kind] = spec
         self._by_type[spec.record_type] = spec
         self._pipelines[spec.kind] = pipeline
@@ -1065,14 +1065,14 @@ class Adapter:
         # Pin each attached record to SQLite's current input_ver so later cross-worker edits
         # (even to unprojected tuples/lists) are detected as Stale.
         meta_by_key = self.db._proposal_meta_many(by_key.keys())
+        missing = [k for k in by_key if k not in meta_by_key]
+        if missing:
+            raise KeyError(f"{missing[0]}: case does not exist in ledger")
         for key, rec in by_key.items():
+            row = meta_by_key[key]
             self._records[key] = rec
-            row = meta_by_key.get(key)
-            if row is not None:
-                # Defer facts_json projection until first draft/preview, but pin input_ver now!
-                self._record_sig[key] = (rec, "", "", "", "", row[8])
-            else:
-                self._record_sig.pop(key, None)
+            # Defer facts_json projection until first draft/preview, but pin input_ver now!
+            self._record_sig[key] = (rec, "", "", "", "", row[8])
 
     def _to_case(self, rec: Any) -> Case:
         spec = self._by_type[type(rec)]
@@ -1090,16 +1090,20 @@ class Adapter:
         if spec is None or _raw_str(spec.kind) != kind:
             raise Stale(f"{key}: attached record type does not match registered kind {kind!r}")
         sig = self._record_sig.get(key)
-        if sig is not None and sig[0] is rec and sig[1]:
+        if sig is None or sig[0] is not rec or sig[5] is None:
+            raise Stale(f"{key}: attached record has no verified input revision; call attach() with the latest record")
+        if sig[1]:
             _r, r_kind, r_day, r_owner, r_facts, r_input_ver = sig
         else:
-            pinned_ver = sig[5] if (sig is not None and sig[0] is rec) else None
+            pinned_ver = sig[5]
             case = self._to_case(rec)
+            if _raw_str(case.key) != key:
+                raise Stale(f"{key}: attached record key does not match ledger key")
             r_kind = _raw_str(case.kind)
             r_day = _raw_str(case.on)
             r_owner = _raw_str(case.owner)
             r_facts = _canonical_facts_json(case)
-            r_input_ver = pinned_ver if pinned_ver is not None else row_input_ver
+            r_input_ver = pinned_ver
             self._record_sig[key] = (rec, r_kind, r_day, r_owner, r_facts, r_input_ver)
         if (
             r_input_ver != row_input_ver

@@ -758,6 +758,9 @@ class ErgonomicBindingAndFrozenFastPathTests(unittest.TestCase):
                 [row], [*base, Rule("hold", "job", "review", {"tier": "second"}, priority=1)], day
             )
             a.bind("job", Row, key="key", on="day", owner="owner", derived=lambda r: {"tier": "second"}, steps={"out": lambda c: c.outcome}, replace_existing=True)
+            with self.assertRaises(KeyError):
+                a.draft("K")
+            a.attach([row])
             with self.assertRaises(Stale):
                 a.draft("K")
 
@@ -825,6 +828,59 @@ class ErgonomicBindingAndFrozenFastPathTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             facts_from({"a": {"b": 1}}, derived={"a.b": 2})
+
+        # 6. Final cross-check probes: replace_existing drops stale pins, attach rejects absent keys,
+        #    and fail-closed _strict_eq catches Token case change, Decimal scale, dict_keys.mapping, and tz datetime!
+        from datetime import datetime
+        from decimal import Decimal
+
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "rebind.sqlite")
+            steps = {"out": lambda c: (c.outcome, c.record.parcels)}
+            with Adapter(db) as a, Adapter(db) as b:
+                a.bind("job", Row, key="key", on="day", owner="owner", steps=steps).load([row], base, day)
+                b.bind("job", Row, key="key", on="day", owner="owner", steps=steps).attach([row])
+                b.revise(replace(row, parcels=("new",)), 1)
+                a.bind("job", Row, key="key", on="day", owner="owner", steps=steps, replace_existing=True)
+                with self.assertRaises(KeyError):
+                    a.draft("K")
+                with self.assertRaises(KeyError):
+                    a.preview([Rule("two", "job", "go")])
+
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "absent.sqlite")
+            with Adapter(db) as a, Adapter(db) as b:
+                a.bind("job", Row, key="key", on="day", owner="owner", steps={"out": lambda c: c.record.parcels}).load([], base, day)
+                b.bind("job", Row, key="key", on="day", owner="owner", steps={"out": lambda c: c.record.parcels})
+                with self.assertRaises(KeyError):
+                    b.attach([row])
+
+        for steps, exp1, exp2 in (
+            ({"m": lambda c: CaseInsensitive("ABC" if c.record.val == 1 else "abc"), "out": lambda c: str(c.step("m"))}, "ABC", "abc"),
+            ({"m": lambda c: Decimal("1.00" if c.record.val == 1 else "1.0"), "out": lambda c: str(c.step("m"))}, "1.00", "1.0"),
+            ({"m": lambda c: {"price": c.record.val}.keys(), "out": lambda c: c.step("m").mapping["price"]}, 1, 2),
+            (
+                {
+                    "m": lambda c: datetime.fromisoformat("2026-12-26T23:00:00-06:00" if c.record.val == 1 else "2026-12-27T05:00:00+00:00"),
+                    "out": lambda c: c.step("m").date().isoformat(),
+                },
+                "2026-12-26",
+                "2026-12-27",
+            ),
+        ):
+            with Adapter() as a:
+                a.bind("job", Row, key="key", on="day", owner="owner", steps=steps).load([row], base, day)
+                self.assertEqual(a.draft("K").value, exp1)
+                a.revise(replace(row, val=2), 1)
+                self.assertEqual(a.draft("K").value, exp2)
+
+        with Adapter() as a:
+            a.bind("job", Row, key="key", on="day", owner="owner", steps={"out": lambda c: str(c.record.meta.note)}).load(
+                [replace(row, meta=Meta(CaseInsensitive("ABC")))], base, day
+            )
+            self.assertEqual(a.draft("K").value, "ABC")
+            a.revise(replace(row, meta=Meta(CaseInsensitive("abc"))), 1)
+            self.assertEqual(a.draft("K").value, "abc")
 
 
 if __name__ == "__main__":
