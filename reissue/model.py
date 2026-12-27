@@ -141,19 +141,29 @@ class Verdict:
 
 def decide(case: Case, rules: Iterable[Rule], today: str) -> Verdict:
     """Evaluate a case without a database. A possibly decisive missing or mismatched fact stops automation."""
-    day(today)
+    tday = _raw_str(day(today))
+    ckind = _raw_str(case.kind)
+    con = _raw_str(case.on)
+    raw_facts = case.facts
+    if any(type(k) is not str for k in raw_facts):
+        raw_facts = {_raw_str(k): v for k, v in raw_facts.items()}
     possible = []
     best = None
     for rule in rules:
-        if rule.kind != case.kind or not rule.active(today) or not rule.start <= case.on <= rule.end:
+        if (
+            _raw_str(rule.kind) != ckind
+            or not (_raw_str(rule.since) <= tday <= _raw_str(rule.until))
+            or not (_raw_str(rule.start) <= con <= _raw_str(rule.end))
+        ):
             continue
         falsified = False
         missing = set()
         for k, cond in rule.when.items():
-            if k not in case.facts:
-                missing.add(k)
+            rk = _raw_str(k)
+            if rk not in raw_facts:
+                missing.add(rk)
                 continue
-            val = case.facts[k]
+            val = raw_facts[rk]
             if isinstance(cond, Range):
                 if type(val) is int:
                     if not cond.contains(val):
@@ -161,14 +171,14 @@ def decide(case: Case, rules: Iterable[Rule], today: str) -> Verdict:
                         break
                 else:
                     # Non-integer evidence on a numeric predicate is ambiguous, not falsified.
-                    missing.add(k)
+                    missing.add(rk)
             else:
                 if isinstance(val, str):
-                    if val != cond:
+                    if _raw_str(val) != _raw_str(cond):
                         falsified = True
                         break
                 else:
-                    missing.add(k)
+                    missing.add(rk)
         if falsified:
             continue
         possible.append((rule, missing))
@@ -178,7 +188,7 @@ def decide(case: Case, rules: Iterable[Rule], today: str) -> Verdict:
         return Verdict("review", "no applicable rule")
     decisive = [(r, m) for r, m in possible if best is None or r.priority >= best]
     keys = tuple(sorted(_raw_str(r.key) for r, _ in decisive))
-    unknown = tuple(sorted({_raw_str(key) for _, missing in decisive for key in missing}))
+    unknown = tuple(sorted({key for _, missing in decisive for key in missing}))
     if unknown:
         return Verdict("review", "missing facts", keys, unknown)
     outcomes = {_raw_str(r.outcome) for r, _ in decisive}

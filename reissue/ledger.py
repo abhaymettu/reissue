@@ -178,14 +178,15 @@ def _delta(old, new, before, after):
 
 def _possible(facts: dict, when: dict) -> bool:
     for k, cond in when.items():
-        if k not in facts:
+        rk = _raw_str(k)
+        if rk not in facts:
             continue
-        val = facts[k]
+        val = facts[rk]
         if isinstance(cond, Range):
             if type(val) is int and not cond.contains(val):
                 return False
         else:
-            if isinstance(val, str) and val != cond:
+            if isinstance(val, str) and _raw_str(val) != _raw_str(cond):
                 return False
     return True
 
@@ -254,8 +255,11 @@ class Ledger:
 
     def _proposal_meta(self, key):
         row = self._db.execute(
-            "SELECT key, kind, event_day, owner, version, verdict, closed, facts FROM work WHERE key=?",
-            (label(key),),
+            """SELECT w.key, w.kind, w.event_day, w.owner, w.version, w.verdict, w.closed, w.facts,
+                      (SELECT COALESCE(MAX(h.version), 0) FROM history h
+                       WHERE h.item = w.key AND h.event IN ('initial', 'added', 'facts', 'transfer')) AS input_ver
+               FROM work w WHERE w.key=?""",
+            (_raw_str(label(key)),),
         ).fetchone()
         if row is None:
             raise KeyError(key)
@@ -263,11 +267,11 @@ class Ledger:
         verdict = Verdict(v["outcome"], v["reason"], tuple(v["rules"]), tuple(v["missing"]))
         return (
             row["key"], row["kind"], row["event_day"], row["owner"],
-            row["version"], verdict, bool(row["closed"]), row["facts"],
+            row["version"], verdict, bool(row["closed"]), row["facts"], row["input_ver"],
         )
 
     def _proposal_meta_many(self, keys):
-        key_list = [label(k) for k in keys]
+        key_list = [_raw_str(label(k)) for k in keys]
         if not key_list:
             return {}
         out = {}
@@ -276,14 +280,17 @@ class Ledger:
             chunk = key_list[start : start + 500]
             placeholders = ",".join("?" for _ in chunk)
             for row in self._db.execute(
-                f"SELECT key, kind, event_day, owner, version, verdict, closed, facts FROM work WHERE key IN ({placeholders})",
+                f"""SELECT w.key, w.kind, w.event_day, w.owner, w.version, w.verdict, w.closed, w.facts,
+                           (SELECT COALESCE(MAX(h.version), 0) FROM history h
+                            WHERE h.item = w.key AND h.event IN ('initial', 'added', 'facts', 'transfer')) AS input_ver
+                    FROM work w WHERE w.key IN ({placeholders})""",
                 chunk,
             ):
                 v = json.loads(row["verdict"])
                 verdict = Verdict(v["outcome"], v["reason"], tuple(v["rules"]), tuple(v["missing"]))
                 out[row["key"]] = (
                     row["key"], row["kind"], row["event_day"], row["owner"],
-                    row["version"], verdict, bool(row["closed"]), row["facts"],
+                    row["version"], verdict, bool(row["closed"]), row["facts"], row["input_ver"],
                 )
         return out
 

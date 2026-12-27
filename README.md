@@ -100,8 +100,8 @@ Reissue enforces its stale-action boundary at the SQLite transaction. It does no
 <summary>Record contract, storage, and performance trade-offs</summary>
 
 - **Record contract:** pass frozen dataclasses or copy-on-write records via `app.revise(record, version)` rather than mutating attached records in place. Step functions must return concrete values (not tracked `ctx.record` views) and read changing inputs through `ctx.record`, `ctx.step(...)`, and `ctx.{key,on,owner,outcome,rules,reason}`.
-- **Persistence:** proposals, policy revisions, versions, and audit history persist in SQLite; step caches live in process memory. After a restart or another worker's `revise()`, call `app.attach(records)` with the latest records (stale attachments raise `Stale`).
-- **When simpler wins:** on cheap domestic formatting, whole-draft recomputation is faster (`1.03×` ongoing wall / `1.15×` CPU); on policy changes affecting nearly every open case, index selection adds overhead over a full scan; on cold startup (`1.46×`) and cold restart (`1.35×–2.28×` across workloads), initial reflection and read-trace recording cost more than hand-written extractors. Full numbers live in [docs/results.md](docs/results.md).
+- **Persistence:** proposals, policy revisions, versions, and audit history persist in SQLite; step caches live in process memory. After a restart or another worker's `revise()`, call `app.attach(records)` with the latest records (stale attachments—including cross-worker edits to unprojected tuples—raise `Stale`; calling `attach()` asserts the supplied records are current for unprojected fields).
+- **When simpler wins:** on cheap domestic formatting, whole-draft recomputation is faster (`1.03×` ongoing wall / `1.15×` CPU); on policy changes affecting nearly every open case, index selection adds overhead over a full scan; on cold startup (`1.46×` paired on `98ed0a1`) and cold restart (`1.35×–2.38×` ratio of medians across workloads on `98ed0a1`, rising to `4.92×` paired on 3-team restart after adding cross-worker stale-attachment verification), initial reflection and read-trace recording cost more than hand-written extractors. Full revision-pinned numbers live in [docs/results.md](docs/results.md).
 
 </details>
 
@@ -111,7 +111,7 @@ Run from the repository root with Python 3.11+ (Node.js is only needed for `exam
 
 | Check | Expect |
 | --- | --- |
-| `python3 -m unittest discover` | `Ran 58 tests ... OK` |
+| `python3 -m unittest discover` | `Ran 59 tests ... OK` |
 | `python3 -m reissue demo` | `Approved · old ORD-7 proposal blocked` |
 | `python3 -m examples.retail` | Expires holiday exception, keeps closed exchange |
 | `python3 -m examples.handoff` | Python blocks stale v1; Node.js finishes v3 |

@@ -676,6 +676,156 @@ class ErgonomicBindingAndFrozenFastPathTests(unittest.TestCase):
             self.assertEqual(rehearsed["K"].value, "str")
             self.assertEqual(a.draft("K").value, "str")
 
+    def test_recheck_blockers_unprojected_tuples_transfer_guards_replace_namedtuple_and_custom_str_eq(self):
+        from collections import OrderedDict
+        from typing import NamedTuple
+
+        day = "2026-12-26"
+        base = [Rule("base", "job", "ok")]
+
+        @dataclass(frozen=True)
+        class Meta:
+            note: str = "A"
+
+        @dataclass(frozen=True)
+        class Row:
+            key: str = "K"
+            day: str = "2026-12-26"
+            owner: str = "alice"
+            val: int = 1
+            parcels: tuple = ("old",)
+            meta: object = Meta()
+
+        row = Row()
+        derived = lambda r: {"team": r.owner}
+
+        # 1. Cross-worker revise on unprojected tuple raises Stale on Worker A's preview/draft/transfer!
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "unproj.sqlite")
+            steps = {"out": lambda c: (c.outcome, c.record.parcels, c.record.val)}
+            with Adapter(db) as a, Adapter(db) as b:
+                a.bind("job", Row, key="key", on="day", owner="owner", steps=steps).load([row], base, day)
+                b.bind("job", Row, key="key", on="day", owner="owner", steps=steps).attach([row])
+                updated = replace(row, parcels=("new",))
+                b.revise(updated, 1)
+                with self.assertRaises(Stale):
+                    a.preview([Rule("two", "job", "go")])
+                with self.assertRaises(Stale):
+                    a.draft("K")
+                with self.assertRaises(Stale):
+                    a.transfer("K", a.get("K").version, "bob")
+                a.attach([updated])
+                self.assertEqual(a.draft("K").value, ("ok", ("new",), 1))
+
+        # 2. Transfer guards: stale attachment blocked, unattached worker blocked, key-mutating setter blocked!
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "xfer.sqlite")
+            steps = {"out": lambda c: (c.outcome, c.record.val)}
+            with Adapter(db) as a, Adapter(db) as b:
+                a.bind("job", Row, key="key", on="day", owner="owner", derived=derived, steps=steps).load(
+                    [row], [*base, Rule("hold", "job", "review", {"val": Range(low=2)}, priority=2)], day
+                )
+                b.bind("job", Row, key="key", on="day", owner="owner", derived=derived, steps=steps).attach([row])
+                b.revise(replace(row, val=2), 1)
+                cur = a.get("K")
+                with self.assertRaises(Stale):
+                    a.transfer("K", cur.version, "bob")
+                self.assertEqual(a.get("K").verdict.outcome, "review")
+
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "unattached.sqlite")
+            with Adapter(db) as a, Adapter(db) as b:
+                a.bind("job", Row, key="key", on="day", owner="owner", derived=derived, steps={"out": lambda c: c.outcome}).load(
+                    [row], [*base, Rule("alice", "job", "alice-only", {"team": "alice"}, priority=2)], day
+                )
+                b.bind("job", Row, key="key", on="day", owner="owner", derived=derived, steps={"out": lambda c: c.outcome})
+                with self.assertRaises(KeyError):
+                    b.transfer("K", 1, "bob")
+
+        with Adapter() as a:
+            a.bind(
+                "job", Row, key="key", on="day", owner="owner", derived=derived,
+                set_owner=lambda r, v: replace(r, owner=v, key="L"),
+                steps={"out": lambda c: c.record.val},
+            ).load([row, replace(row, key="L", val=50)], base, day)
+            with self.assertRaises(ValueError):
+                a.transfer("K", 1, "bob")
+            self.assertEqual(a.get("L").case.facts["val"], 50)
+
+        # 3. replace_existing atomicity, derived signature invalidation, and cross-type cleanup!
+        with Adapter() as a:
+            a.bind("job", Row, key="key", on="day", owner="owner", derived=lambda r: {"tier": "first"}, steps={"out": lambda c: c.outcome}).load(
+                [row], [*base, Rule("hold", "job", "review", {"tier": "second"}, priority=1)], day
+            )
+            a.bind("job", Row, key="key", on="day", owner="owner", derived=lambda r: {"tier": "second"}, steps={"out": lambda c: c.outcome}, replace_existing=True)
+            with self.assertRaises(Stale):
+                a.draft("K")
+
+        @dataclass(frozen=True)
+        class Other(Row):
+            extra: str = "X"
+
+        with Adapter() as a:
+            a.bind("job", Row, key="key", on="day", owner="owner", steps={"out": lambda c: c.record.val}).load([row], base, day)
+            a.bind("job", Other, key="key", on="day", owner="owner", steps={"out": lambda c: c.record.extra}, replace_existing=True)
+            with self.assertRaises(KeyError):
+                a.draft("K")
+            with self.assertRaises(KeyError):
+                a.add(replace(row, key="J"))
+
+        with Adapter() as a:
+            a.bind("job", Row, key="key", on="day", owner="owner", steps={"out": lambda c: c.record.val}).load([row], base, day)
+            with self.assertRaises(ValueError):
+                a.bind("job", Row, key="key", on="day", owner="owner", derived=derived, steps={"out": None}, replace_existing=True)
+            self.assertNotIn("team", a.revise(row, 1).case.facts)
+
+        # 4. NamedTuple escaping proxy, NamedTuple ordered/typed equality, dict_keys order, and signed zero (-0.0)!
+        class Box(NamedTuple):
+            entry: object
+
+        for bad_row, steps in (
+            (row, {"m": lambda c: Box(c.record.meta), "out": lambda c: c.step("m").entry.note}),
+            (replace(row, meta={"note": "A"}), {"m": lambda c: Box(c.record.meta), "out": lambda c: c.step("m").entry["note"]}),
+        ):
+            with Adapter() as a:
+                a.bind("job", Row, key="key", on="day", owner="owner", steps=steps).load([bad_row], base, day)
+                with self.assertRaises(TypeError):
+                    a.draft("K")
+
+        for steps, exp1, exp2 in (
+            ({"m": lambda c: Box(dict.fromkeys("ab" if c.record.val == 1 else "ba")), "out": lambda c: "".join(c.step("m").entry)}, "ab", "ba"),
+            ({"m": lambda c: Box(OrderedDict.fromkeys("ab" if c.record.val == 1 else "ba")), "out": lambda c: "".join(c.step("m").entry)}, "ab", "ba"),
+            ({"m": lambda c: Box(1 if c.record.val == 1 else True), "out": lambda c: type(c.step("m").entry).__name__}, "int", "bool"),
+            ({"m": lambda c: dict.fromkeys("ab" if c.record.val == 1 else "ba").keys(), "out": lambda c: "".join(c.step("m"))}, "ab", "ba"),
+            ({"m": lambda c: 0.0 if c.record.val == 1 else -0.0, "out": lambda c: str(c.step("m"))}, "0.0", "-0.0"),
+        ):
+            with Adapter() as a:
+                a.bind("job", Row, key="key", on="day", owner="owner", steps=steps).load([row], base, day)
+                self.assertEqual(a.draft("K").value, exp1)
+                a.revise(replace(row, val=2), 1)
+                self.assertEqual(a.draft("K").value, exp2)
+
+        # 5. Case-insensitive str subclass follows exact underlying text semantics; derived conflicts raise ValueError!
+        class CaseInsensitive(str):
+            def __eq__(self, other):
+                return self.lower() == str(other).lower()
+
+            def __ne__(self, other):
+                return not self.__eq__(other)
+
+            def __hash__(self):
+                return hash(self.lower())
+
+        with Ledger() as db:
+            rules = [*base, Rule("special", "job", "special", {"code": "abc"}, priority=1)]
+            db.load([Case("K", "job", day, {"code": CaseInsensitive("ABC")})], rules, day)
+            p = db.get("K")
+            self.assertEqual(p.verdict, decide(p.case, db.rules(), day))
+            self.assertEqual(p.verdict.outcome, "ok")
+
+        with self.assertRaises(ValueError):
+            facts_from({"a": {"b": 1}}, derived={"a.b": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

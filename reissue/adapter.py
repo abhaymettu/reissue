@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, MappingView
 from dataclasses import dataclass, fields, is_dataclass, replace
+import math
 from typing import Any, Callable, Iterable
 
 from .ledger import Ledger, Preview, Proposal, Stale, _json
@@ -75,26 +76,46 @@ def _valid_text(value: str) -> bool:
     return bool(stripped) and stripped == raw and "\0" not in raw
 
 
-def _contains_tracked_proxy(val: Any) -> bool:
+def _contains_tracked_proxy(val: Any, _seen: set[int] | None = None) -> bool:
     t = type(val)
     if t in _IMMUTABLE_SCALARS:
         return False
     if t is _TrackedView or t is _TrackedMapping:
         return True
-    if t is tuple or t is list or t is set or t is frozenset:
-        return any(_contains_tracked_proxy(x) for x in val)
+    oid = id(val)
+    if _seen is None:
+        _seen = {oid}
+    elif oid in _seen:
+        return False
+    else:
+        _seen.add(oid)
+    if isinstance(val, (tuple, list, set, frozenset)):
+        return any(_contains_tracked_proxy(x, _seen) for x in val)
+    if isinstance(val, MappingView):
+        return any(_contains_tracked_proxy(x, _seen) for x in val)
     kind = _KIND_CACHE.get(t)
     if kind is None:
         kind = _type_kind(t)
     if kind == 1:
-        return any(_contains_tracked_proxy(getattr(val, f)) for f in _DC_FIELDS[t])
+        return any(_contains_tracked_proxy(getattr(val, f), _seen) for f in _DC_FIELDS[t])
     if kind == 2:
-        return any(_contains_tracked_proxy(k) or _contains_tracked_proxy(v) for k, v in val.items())
+        return any(_contains_tracked_proxy(k, _seen) or _contains_tracked_proxy(v, _seen) for k, v in val.items())
+    d = getattr(val, "__dict__", None)
+    if d:
+        if any(_contains_tracked_proxy(v, _seen) for v in d.values()):
+            return True
+    slots = getattr(t, "__slots__", ())
+    if isinstance(slots, str):
+        slots = (slots,)
+    for slot in slots:
+        v = getattr(val, slot, _MISSING)
+        if v is not _MISSING and _contains_tracked_proxy(v, _seen):
+            return True
     return False
 
 
 def _strict_eq(a: Any, b: Any) -> bool:
-    """Recursive type-and-value equality so 1 != True, 1 != 1.0, and 'DE' != StrEnum('DE')."""
+    """Recursive type-and-value equality so 1 != True, 0.0 != -0.0, 1 != 1.0, and 'DE' != StrEnum('DE')."""
     if a is b:
         return True
     if a is _MISSING or b is _MISSING:
@@ -102,9 +123,13 @@ def _strict_eq(a: Any, b: Any) -> bool:
     ta = type(a)
     if ta is not type(b):
         return False
+    if ta is float:
+        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
     if ta in _PRIMITIVE_EQ_TYPES:
         return a == b
-    if ta is tuple or ta is list:
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, MappingView):
         return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
     if ta is set or ta is frozenset:
         if len(a) != len(b):
@@ -206,7 +231,7 @@ def facts_from(
     if derived:
         for k, v in derived.items():
             if v is not None:
-                facts[k] = v
+                _put(_raw_str(k), v)
     return facts
 
 
@@ -591,8 +616,7 @@ def _valid_entry(record: Any, entry: tuple) -> bool:
         old = entry[2]
         if cur is old:
             return True
-        tc = type(cur)
-        return tc is type(old) and (cur == old if tc in _PRIMITIVE_EQ_TYPES else _strict_eq(cur, old))
+        return _strict_eq(cur, old)
     if kind == "a2":
         c1 = getattr(record, entry[1], _MISSING)
         if c1 is _MISSING or c1 is None:
@@ -601,8 +625,7 @@ def _valid_entry(record: Any, entry: tuple) -> bool:
         old = entry[3]
         if cur is old:
             return True
-        tc = type(cur)
-        return tc is type(old) and (cur == old if tc in _PRIMITIVE_EQ_TYPES else _strict_eq(cur, old))
+        return _strict_eq(cur, old)
     if kind == "t1":
         cur = getattr(record, entry[1], _MISSING)
         return cur is not _MISSING and type(cur) is entry[2]
@@ -948,8 +971,8 @@ class Adapter:
         self._by_type: dict[type, TeamSpec] = {}
         self._pipelines: dict[str, _Pipeline] = {}
         self._records: dict[str, Any] = {}
-        # Cache projected (rec_obj, kind, event_day, owner, facts_json) to detect stale attachments.
-        self._record_sig: dict[str, tuple[Any, str, str, str, str]] = {}
+        # Cache (rec_obj, kind, event_day, owner, facts_json, input_ver) to detect stale attachments.
+        self._record_sig: dict[str, tuple[Any, str, str, str, str, int | None]] = {}
 
     def __enter__(self) -> "Adapter":
         return self
@@ -961,14 +984,34 @@ class Adapter:
         self.db.close()
 
     def register(self, spec: TeamSpec, *, replace_existing: bool = False) -> None:
+        # Validate pipeline BEFORE mutating any registry map so failed registration is atomic.
+        pipeline = _Pipeline(spec.output, spec.steps)
+        old_kind_spec = self._by_kind.get(spec.kind)
+        old_type_spec = self._by_type.get(spec.record_type)
         if not replace_existing:
-            if spec.kind in self._by_kind:
+            if old_kind_spec is not None:
                 raise ValueError(f"kind {spec.kind!r} is already registered")
-            if spec.record_type in self._by_type:
+            if old_type_spec is not None:
                 raise ValueError(f"record type {spec.record_type.__name__!r} is already registered")
+        else:
+            if old_type_spec is not None and old_type_spec.kind != spec.kind:
+                raise ValueError(
+                    f"record type {spec.record_type.__name__!r} is already registered under kind {old_type_spec.kind!r}"
+                )
+            if old_kind_spec is not None and old_kind_spec.record_type is not spec.record_type:
+                self._by_type.pop(old_kind_spec.record_type, None)
+                # Drop attachments of the replaced record type so stale types cannot enter the new pipeline.
+                for k, rec in list(self._records.items()):
+                    if type(rec) is old_kind_spec.record_type:
+                        self._records.pop(k, None)
+                        self._record_sig.pop(k, None)
+            # Invalidate cached signatures for this kind so revised derived_facts/exclude re-verify.
+            for k, rec in list(self._records.items()):
+                if type(rec) is spec.record_type:
+                    self._record_sig.pop(k, None)
         self._by_kind[spec.kind] = spec
         self._by_type[spec.record_type] = spec
-        self._pipelines[spec.kind] = _Pipeline(spec.output, spec.steps)
+        self._pipelines[spec.kind] = pipeline
 
     def bind(
         self,
@@ -1007,12 +1050,29 @@ class Adapter:
         self._pipelines[kind].replace_steps(updates)
 
     def attach(self, records) -> None:
-        """Re-attach domain records from application storage after reopening a persisted Ledger."""
-        for rec in records:
+        """Re-attach domain records from application storage and pin them to current ledger input revisions.
+
+        Trust boundary: the caller asserts the supplied records match the latest persisted inputs
+        for any fields omitted from policy facts (such as tuples or lists).
+        """
+        rec_list = list(records)
+        if not rec_list:
+            return
+        by_key: dict[str, Any] = {}
+        for rec in rec_list:
             spec = self._by_type[type(rec)]
-            key = _raw_str(spec.key_of(rec))
+            by_key[_raw_str(spec.key_of(rec))] = rec
+        # Pin each attached record to SQLite's current input_ver so later cross-worker edits
+        # (even to unprojected tuples/lists) are detected as Stale.
+        meta_by_key = self.db._proposal_meta_many(by_key.keys())
+        for key, rec in by_key.items():
             self._records[key] = rec
-            self._record_sig.pop(key, None)
+            row = meta_by_key.get(key)
+            if row is not None:
+                # Defer facts_json projection until first draft/preview, but pin input_ver now!
+                self._record_sig[key] = (rec, "", "", "", "", row[8])
+            else:
+                self._record_sig.pop(key, None)
 
     def _to_case(self, rec: Any) -> Case:
         spec = self._by_type[type(rec)]
@@ -1020,36 +1080,42 @@ class Adapter:
         facts = facts_from(rec, derived=derived, exclude=spec.exclude_fields)
         return Case(spec.key_of(rec), spec.kind, spec.date_of(rec), facts, spec.owner_of(rec))
 
-    def _sig_for(self, key: str, rec: Any) -> tuple[Any, str, str, str, str]:
-        sig = self._record_sig.get(key)
-        if sig is not None and sig[0] is rec:
-            return sig
-        case = self._to_case(rec)
-        sig = (
-            rec,
-            _raw_str(case.kind),
-            _raw_str(case.on),
-            _raw_str(case.owner),
-            _canonical_facts_json(case),
-        )
-        self._record_sig[key] = sig
-        return sig
-
-    def _verified_record(self, key: str, kind: str, event_day: str, owner: str, row_facts: str) -> Any:
+    def _verified_record(
+        self, key: str, kind: str, event_day: str, owner: str, row_facts: str, row_input_ver: int
+    ) -> Any:
         rec = self._records.get(key)
         if rec is None:
             raise KeyError(f"{key}: domain record not attached; call attach() after restart")
-        _r, r_kind, r_day, r_owner, r_facts = self._sig_for(key, rec)
-        if r_kind != kind or r_day != event_day or r_owner != owner or r_facts != row_facts:
+        spec = self._by_type.get(type(rec))
+        if spec is None or _raw_str(spec.kind) != kind:
+            raise Stale(f"{key}: attached record type does not match registered kind {kind!r}")
+        sig = self._record_sig.get(key)
+        if sig is not None and sig[0] is rec and sig[1]:
+            _r, r_kind, r_day, r_owner, r_facts, r_input_ver = sig
+        else:
+            pinned_ver = sig[5] if (sig is not None and sig[0] is rec) else None
+            case = self._to_case(rec)
+            r_kind = _raw_str(case.kind)
+            r_day = _raw_str(case.on)
+            r_owner = _raw_str(case.owner)
+            r_facts = _canonical_facts_json(case)
+            r_input_ver = pinned_ver if pinned_ver is not None else row_input_ver
+            self._record_sig[key] = (rec, r_kind, r_day, r_owner, r_facts, r_input_ver)
+        if (
+            r_input_ver != row_input_ver
+            or r_kind != kind
+            or r_day != event_day
+            or r_owner != owner
+            or r_facts != row_facts
+        ):
             raise Stale(f"{key}: attached record is out of sync with ledger; call attach() with the latest record")
         return rec
 
     def load(self, records, rules: tuple[Rule, ...] | list[Rule], today: str) -> None:
         cases = []
         staged_recs: dict[str, Any] = {}
-        staged_sigs: dict[str, tuple[Any, str, str, str, str]] = {}
+        staged_sigs: dict[str, tuple[Any, str, str, str, str, int | None]] = {}
         for rec in records:
-            spec = self._by_type[type(rec)]
             case = self._to_case(rec)
             key = _raw_str(case.key)
             staged_recs[key] = rec
@@ -1059,6 +1125,7 @@ class Adapter:
                 _raw_str(case.on),
                 _raw_str(case.owner),
                 _canonical_facts_json(case),
+                1,  # initial load always writes history version 1
             )
             cases.append(case)
         self.db.load(cases, rules, today)
@@ -1076,6 +1143,7 @@ class Adapter:
             _raw_str(case.on),
             _raw_str(case.owner),
             _canonical_facts_json(case),
+            p.version,
         )
         return p
 
@@ -1090,30 +1158,34 @@ class Adapter:
             _raw_str(case.on),
             _raw_str(case.owner),
             _canonical_facts_json(case),
+            p.version,
         )
         return p
 
     def transfer(self, key: str, version: int, owner: str) -> Proposal:
         rkey = _raw_str(key)
         rowner = _raw_str(owner)
-        if rkey not in self._records:
-            return self.db.transfer(key, version, owner)
-        rec = self._records[rkey]
+        p_key, kind, event_day, cur_owner, cur_ver, _verdict, closed, row_facts, row_input_ver = self.db._proposal_meta(rkey)
+        if closed or type(version) is not int or cur_ver != version:
+            raise Stale(f"{rkey}: closed or superseded proposal")
+        rec = self._verified_record(p_key, kind, event_day, cur_owner, row_facts, row_input_ver)
         spec = self._by_type[type(rec)]
         if spec.set_owner is None:
             raise ValueError(f"{spec.kind!r}: transfer requires a set_owner handler on TeamSpec")
         # Validate and project updated record BEFORE committing to SQLite.
-        old_case = self._to_case(rec)
         updated_rec = spec.set_owner(rec, rowner)
+        if type(updated_rec) is not spec.record_type:
+            raise ValueError(f"{spec.kind!r}: set_owner must return {spec.record_type.__name__}")
+        if _raw_str(spec.key_of(updated_rec)) != rkey:
+            raise ValueError(f"{spec.kind!r}: set_owner cannot change record key {rkey!r}")
         if _raw_str(spec.owner_of(updated_rec)) != rowner:
             raise ValueError(f"{spec.kind!r}: set_owner did not update record owner to {owner!r}")
         updated_case = self._to_case(updated_rec)
-        old_facts = _canonical_facts_json(old_case)
         new_facts = _canonical_facts_json(updated_case)
-        if new_facts != old_facts or _raw_str(updated_case.on) != _raw_str(old_case.on):
+        if new_facts != row_facts or _raw_str(updated_case.on) != event_day:
             p = self.db.revise(updated_case, version)
         else:
-            p = self.db.transfer(key, version, owner)
+            p = self.db.transfer(rkey, version, rowner)
         self._records[rkey] = updated_rec
         self._record_sig[rkey] = (
             updated_rec,
@@ -1121,6 +1193,7 @@ class Adapter:
             _raw_str(updated_case.on),
             rowner,
             new_facts,
+            p.version,
         )
         return p
 
@@ -1130,8 +1203,8 @@ class Adapter:
         return p
 
     def draft(self, key: str) -> TypedRender:
-        p_key, kind, event_day, owner, _version, verdict, closed, row_facts = self.db._proposal_meta(key)
-        rec = self._verified_record(p_key, kind, event_day, owner, row_facts)
+        p_key, kind, event_day, owner, _version, verdict, closed, row_facts, row_input_ver = self.db._proposal_meta(key)
+        rec = self._verified_record(p_key, kind, event_day, owner, row_facts, row_input_ver)
         return self._pipelines[kind].render_meta(
             rec,
             key=p_key,
@@ -1152,7 +1225,7 @@ class Adapter:
             row = meta_by_key.get(change.key)
             if row is None:
                 raise Stale("change and draft refer to different proposals")
-            p_key, kind, event_day, owner, version, verdict, closed, row_facts = row
+            p_key, kind, event_day, owner, version, verdict, closed, row_facts, row_input_ver = row
             if (
                 p_key != change.key
                 or owner != change.owner
@@ -1160,7 +1233,7 @@ class Adapter:
                 or verdict != change.before
             ):
                 raise Stale("change and draft refer to different proposals")
-            rec = self._verified_record(p_key, kind, event_day, owner, row_facts)
+            rec = self._verified_record(p_key, kind, event_day, owner, row_facts, row_input_ver)
             rehearsed[change.key] = self._pipelines[kind].render_meta(
                 rec,
                 key=p_key,
