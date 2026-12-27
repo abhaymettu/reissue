@@ -20,10 +20,11 @@ Use one sentence per line. In an Obsidian note, keep policy blocks at the top le
 Square brackets indicate optional clauses. Keep the words, punctuation and order shown.
 
 ```text
-key: For kind [on day [through day]] [when field=value [and field=value]...], issue outcome [at priority integer] [active on day [through day]].
+key: For kind [on day [through day]] [when condition [and condition]...], issue outcome [at priority integer] [active on day [through day]].
 ```
 
-- Use identifiers made of letters, digits and underscores. Dots and hyphens can separate parts, as in `in-store`. Matches are exact and case-sensitive.
+- Each `condition` is either an exact string match (`field=value`) or a signed 64-bit integer comparison (`field>=N`, `field>N`, `field<=N`, `field<N`). Combine one lower bound and one upper bound on the same field with `and` (for example, `amount>=10000 and amount<50000`).
+- Use identifiers made of letters, digits and underscores. Dots and hyphens can separate parts, as in `in-store` or `vendor.country`. String matches are exact and case-sensitive.
 - Write days as `YYYY-MM-DD`. Each date clause covers one day unless you give an inclusive range. Omit a clause to leave that interval unrestricted.
 - `on` filters the case date. `active on` filters the ledger's operational day. A rule may have either, both or neither.
 - All conditions must hold. Higher priority wins, with zero as the default. Use signed 32-bit integers. Conflicts at the highest applicable priority and potentially decisive missing facts require review. The outcome `review` always routes to a person.

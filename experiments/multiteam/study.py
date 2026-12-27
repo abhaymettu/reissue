@@ -422,7 +422,7 @@ class _RivalMultiTeamBase:
         return self.db.approve(rules, token, today, by=by)
 
 
-# --- CLIENT CODE: RIVAL EXPLICIT-DEP INDEXED WORKFLOW (3 TEAMS) ---
+# --- CLIENT CODE: RIVAL CASE EXTRACTORS (3 TEAMS) ---
 
 
 def _rival_case_extractor(rec: Any) -> Case:
@@ -486,6 +486,9 @@ def _rival_case_extractor(rec: Any) -> Case:
         }
         return Case(rec.ticket_id, "refund", rec.flight_day, facts, rec.agent)
     raise TypeError(type(rec))
+
+
+# --- CLIENT CODE: RIVAL EXPLICIT-DEP INDEXED WORKFLOW (3 TEAMS) ---
 
 
 class RivalIndexedClean(_RivalMultiTeamBase):
@@ -632,7 +635,7 @@ class RivalWholeDraft(_RivalMultiTeamBase):
         return out
 
 
-# ---------------------------------------------------------------------------
+# --- BENCHMARK HARNESS ---
 # Reissue Wrapper matching benchmark protocol
 # ---------------------------------------------------------------------------
 
@@ -709,10 +712,12 @@ def measure_multiteam_loc() -> dict:
             continue
         sections[cur].append(line)
     counts = {k: _count_code_lines("\n".join(v)) for k, v in sections.items()}
+    extractors = counts["CLIENT CODE: RIVAL CASE EXTRACTORS (3 TEAMS)"]
     return {
         "reissue_auto_3teams_client_loc": counts["CLIENT CODE: REISSUE AUTO (3 TEAMS VIA Adapter.bind)"],
-        "rival_indexed_clean_3teams_client_loc": counts["CLIENT CODE: RIVAL EXPLICIT-DEP INDEXED WORKFLOW (3 TEAMS)"],
-        "rival_whole_draft_3teams_client_loc": counts["CLIENT CODE: RIVAL WHOLE-DRAFT (3 TEAMS)"],
+        "rival_indexed_clean_3teams_client_loc": extractors + counts["CLIENT CODE: RIVAL EXPLICIT-DEP INDEXED WORKFLOW (3 TEAMS)"],
+        "rival_whole_draft_3teams_client_loc": extractors + counts["CLIENT CODE: RIVAL WHOLE-DRAFT (3 TEAMS)"],
+        "rival_case_extractors_loc": extractors,
         "rival_shared_runner_loc": counts["SHARED INFRASTRUCTURE: RIVAL MULTI-TEAM LEDGER RUNNER"],
         "reissue_adapter_library_loc": _count_code_lines((Path(__file__).resolve().parents[2] / "reissue" / "adapter.py").read_text(encoding="utf-8")),
         "manual_case_extractors": {"reissue_auto": 0, "rival_indexed_clean": 3, "rival_whole_draft": 3},

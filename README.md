@@ -1,24 +1,37 @@
 # Reissue
 
-An airline adds a storm waiver after the support desk has drafted thousands of replies. Which customers now qualify for refunds? Which replies can still go out? Which calculations can the desk keep?
+**Change one operational rule and preview, approve, and repair every open decision it affects—without migrating cases or hand-maintaining invalidation keys.**
 
-Reissue compiles an edit to a policy into a set of changes to unfinished work. An operator can inspect the new replies before approval. An agent waking up with an obsolete draft cannot complete it in the ledger.
+Reissue is a zero-dependency Python 3.11+ library and CLI backed by SQLite. Reach for it when agents or services have drafts in flight and a policy exception, threshold shift, or expiry arrives before those actions finish.
 
-## Try a change
+[Quickstart](#quickstart) · [Python API](docs/interface.md) · [Results](docs/results.md) · [License](#license)
 
-Run from this checkout with Python 3.11 or later. No account or package install is needed.
+<p>
+  <picture>
+    <source media="(max-width: 767px)" srcset="docs/hero-small.svg">
+    <img src="docs/hero.svg" alt="Adding a storm waiver for ORD leaves completed ORD-4 and unchanged JFK-5 untouched, holds TBD-2 for review because its origin is missing, blocks stale ORD-7 v1 credit-desk, and repairs ORD-7 v2 to refund-desk while reusing the ticket balance.">
+  </picture>
+</p>
+
+One new storm waiver arrives while four cancellations sit in the ledger. Completed `ORD-4` stays historical, `JFK-5` is skipped, `TBD-2` pauses for human review on a missing origin, and `ORD-7` blocks its stale credit draft while repairing to a refund that reuses the ticket balance calculation.
+
+## How it works
+
+**Index the open question, not the pages read.** Saving documents an agent consulted misses a newly added exception. Reissue indexes open case facts (exact strings, `StrEnum` subtypes, and signed 64-bit integer `Range` bounds) alongside missing-fact shapes, running `27.4×` faster than full replay on seven narrow edits in a [10,000-case synthetic ledger](docs/results.md).
+
+**Track step dependencies automatically.** Register preexisting frozen dataclasses across teams with `Adapter.bind(...)` and let steps read `ctx.record` directly. Across three heterogeneous workflows (1,200 open records), `Adapter.bind` took **29 LOC** of client code with **0 manual dependency branches** versus **155 LOC** and **11 duplicated branches** for a matched explicit-dependency rival, with **0 stale drafts** through policy cutovers and code revisions ([details](docs/results.md)).
+
+**Preview once, approve atomically, block stale completions.** `preview()` rehearses draft updates without mutating live work. `approve()` recomputes the diff under a SQLite write lock against the preview token. `finish()` rejects any worker carrying a superseded version with `Stale` and routes ambiguous or conflicting cases to `review`.
+
+## Quickstart
+
+Requires Python 3.11+ and SQLite (bundled with Python). No third-party packages, accounts, or network access are needed.
 
 ```sh
+git clone https://github.com/abhaymettu/reissue.git
+cd reissue
 python3 -m examples.rehearse
 ```
-
-The old policy gives everyone a credit. [One additional rule](examples/storm.md) changes that for travelers departing Chicago on December 26.
-
-```reissue
-storm: For cancellation on 2026-12-26 when origin=ORD, issue refund at priority 10.
-```
-
-The support desk sees both messages before publishing the rule.
 
 ```text
 ORD-7 before  credit-desk
@@ -29,50 +42,82 @@ ORD-7 preview  refund-desk
   Ran destination, message.
   Reused balance.
 TBD-2 preview  Held for review. Missing origin.
+JFK-5 unchanged  We can offer you $218.40 in travel credit for your next flight.
 ```
 
-Now change the amount already used on that ticket. The calculation and message run again. The desk assignment stays valid. The example also leaves a New York ticket alone.
+To install the library and `reissue` CLI into a virtual environment, run `python3 -m pip install .` and `reissue demo`.
 
-For a second domain, run `python3 -m examples.retail`. A holiday exception expires with no document edits. The desk restores the original terms on an open return and preserves a completed exchange.
+### Connect your own dataclasses
 
-## The dependency is a question
+Bind one or more teams onto a single SQLite ledger with `Adapter.bind(...)`. Here a purchase approval threshold drops from `$5,000` to `$3,800` while a draft is open:
 
-When the first worker asked which rules applied, the waiver didn't exist. Saving the pages it read would miss the change. Reissue records each pending question as a case kind, date and facts. An insertion probes that index for cases the new rule could affect. An edit or removal also checks the old scope. Cases missing a decisive fact go to review.
+```python
+from dataclasses import dataclass
+from reissue import Adapter, Range, Rule
 
-1. **Preview.** Compare the complete proposed rule set with the active one. Show the prior decision, new decision, supporting rules and responsible worker. Rehearse changes to draft text through the [workflow API](docs/workflows.md).
-2. **Approve.** Recompute the effects in a write transaction. If a new case would change, or a reviewed case has moved, require a fresh preview. Unrelated work can finish during review.
-3. **Finish.** A worker must present the current proposal version. The ledger verifies the decision before recording completion. Completed work remains historical.
+@dataclass(frozen=True)
+class Purchase:
+    req_id: str
+    day: str
+    approver: str
+    amount_cents: int
+    country: str
 
-## Run it across processes
+day = "2027-03-01"
+rules = [
+    Rule("base", "purchase", "manager"),
+    Rule("cfo", "purchase", "cfo", {"amount_cents": Range(low=500_000)}, priority=10),
+]
 
-```sh
-python3 -m reissue demo
-python3 -m examples.handoff  # also needs Node.js
+with Adapter() as app:
+    app.bind(
+        "purchase", Purchase, key="req_id", on="day", owner="approver",
+        steps={
+            "summary": lambda ctx: f"{ctx.record.country} ${ctx.record.amount_cents / 100:.2f}",
+            "packet": lambda ctx: f"[{ctx.outcome}] {ctx.step('summary')} ({ctx.owner})",
+        },
+    )
+    app.load([Purchase("PO-1", day, "alice", 420_000, "US")], rules, day)
+    print("before:", app.draft("PO-1").value)
+
+    tighter = [
+        rules[0],
+        Rule("cfo", "purchase", "cfo", {"amount_cents": Range(low=380_000)}, priority=10),
+    ]
+    plan, rehearsed = app.preview(tighter)
+    print("preview:", rehearsed["PO-1"].value, "reused:", rehearsed["PO-1"].reused)
+    app.approve(tighter, plan.token, by="finance-ops")
 ```
 
-In the [handoff](examples/README.md), Python drafts a credit. The policy changes. The old job is rejected and a Node.js worker records the corrected refund. All actions are simulated.
-
-To try your own rules, use a fresh directory for the database or supply a new path with `--db`. The following commands run from the repository root.
-
-```sh
-python3 -m reissue init examples/before.md examples/cases.json --today 2026-12-26
-python3 -m reissue finish ORD-4 1
-python3 -m reissue preview examples/storm.md
-# Use the token printed by preview. This JSON projection encodes the same rules.
-python3 -m reissue approve examples/storm.json --by operations --token TOKEN
-python3 -m reissue history ORD-7
+```text
+before: [manager] US $4200.00 (alice)
+preview: [cfo] US $4200.00 (alice) reused: ('summary',)
 ```
 
-Use `--json` before a command for machine-readable output. To install the CLI in a virtual environment, run `python3 -m pip install .`.
+Reissue enforces its stale-action boundary at the SQLite transaction. It does not intercept external payments or side effects executed outside `finish()`, and it does not parse arbitrary English prose—rules use the [Python API](docs/interface.md) or the [structured Markdown/JSON policy format](docs/sources.md).
 
-## Scope
+<details>
+<summary>Record contract, storage, and performance trade-offs</summary>
 
-This is an offline prototype. It supports a [controlled Markdown grammar and a structured workspace snapshot](docs/sources.md). The integration supplies case facts, advances the operational day and uses the ledger at completion. The reviewer name is local attribution. The guarantees end at the SQLite transaction. There is no live workspace connection, automatic interpretation of arbitrary prose or protection for a payment sent outside the ledger.
+- **Record contract:** pass frozen dataclasses or copy-on-write records via `app.revise(record, version)` rather than mutating attached records in place. Step functions must read changing inputs through `ctx.record`, `ctx.step(...)`, and `ctx.{key,on,owner,outcome,rules,reason}`.
+- **Persistence:** proposals, policy revisions, versions, and audit history persist in SQLite; step caches live in process memory. After a process restart, call `app.attach(records)` to reconnect domain records.
+- **When simpler wins:** on cheap single-step formatting, whole-draft recomputation is simpler and faster; on policy changes affecting nearly every open case, index selection adds overhead over a full scan; on cold startup (`1.46×`) and cold restart (`1.37×–2.28×`), initial reflection and read-trace recording cost more than hand-written extractors. Full numbers live in [docs/results.md](docs/results.md).
 
-[Local API](docs/interface.md) · [Measured results](docs/results.md) · [Replay methodology](docs/benchmark.md) · [Controlled comparison](docs/matched.md)
+</details>
 
-```sh
-python3 -m unittest discover -v
-python3 -m benchmarks.replay --cases 10000 --rounds 3
-python3 -m benchmarks.matched --cases 10000 --rounds 4
-```
+## Verification
+
+Run from the repository root with Python 3.11+ (Node.js is only needed for `examples.handoff`):
+
+| Check | Expect |
+| --- | --- |
+| `python3 -m unittest discover` | `Ran 57 tests ... OK` |
+| `python3 -m reissue demo` | `Approved · old ORD-7 proposal blocked` |
+| `python3 -m examples.retail` | Expires holiday exception, keeps closed exchange |
+| `python3 -m examples.handoff` | Python blocks stale v1; Node.js finishes v3 |
+
+Full multi-team and draft-reuse benchmark commands live in [docs/results.md](docs/results.md#reproduce).
+
+## License
+
+[MIT](LICENSE)

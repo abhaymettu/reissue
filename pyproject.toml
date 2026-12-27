@@ -5,9 +5,27 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "reissue"
 version = "0.1.0"
-description = "Preview and repair unfinished decisions when a policy changes"
+description = "Preview, approve, and repair unfinished decisions when a policy changes"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Abhay Mettu"}]
 requires-python = ">=3.11"
 dependencies = []
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://github.com/abhaymettu/reissue"
+Repository = "https://github.com/abhaymettu/reissue"
 
 [project.scripts]
 reissue = "reissue.cli:main"
