@@ -1,0 +1,41 @@
+{
+  "kind": "project",
+  "title": "Reissue",
+  "gist": "When an operational rule changes while drafts are in flight, caching the pages an agent originally read misses a new exception. Reissue indexes open questions in SQLite, previews and atomically approves policy cutovers, and tracks Python step dependencies automatically.",
+  "summary": "Zero-dependency Python and SQLite library for previewing, approving, and repairing open decisions when operational policies change.",
+  "repo": "https://github.com/abhaymettu/reissue",
+  "hero_image": {
+    "light": "docs/hero.svg",
+    "alt": "Adding a storm waiver for ORD leaves completed ORD-4 and unchanged JFK-5 untouched, holds TBD-2 for review because its origin is missing, blocks stale ORD-7 v1 credit-desk, and repairs ORD-7 v2 to refund-desk while reusing the ticket balance."
+  },
+  "headline_numbers": [
+    {
+      "label": "narrow-edit speedup over full ledger scan (10,000 cases)",
+      "value": "27.37×",
+      "command": "python3 -m benchmarks.matched --cases 10000 --rounds 4"
+    },
+    {
+      "label": "client LOC for 3 teams vs 155 LOC explicit-dep rival",
+      "value": "29 LOC",
+      "command": "python3 -m experiments.multiteam.study --per-team 400 --rounds 6"
+    },
+    {
+      "label": "silent stale drafts on omitted v2 conditional read probe",
+      "value": "78 of 300",
+      "command": "python3 -m experiments.draft_reuse.study --mixed-count 1200 --subset-count 600 --rounds 6"
+    },
+    {
+      "label": "passing core and experiment tests (offline, zero deps)",
+      "value": "72/72",
+      "command": "python3 -m unittest discover -v"
+    }
+  ],
+  "site": {
+    "eyebrow": "SQLite policy compiler · 3-team benchmark · 72 tests · MIT",
+    "blurb": "Indexes open case questions and tracks Python step dependencies in SQLite so policy changes repair unfinished drafts without hand-written invalidation keys. Across three heterogeneous workflows (1,200 open records), Adapter.bind cuts client code from 155 LOC to 29 LOC with 0 observed stale drafts.",
+    "card": "29 LOC across 3 teams vs 155 LOC manual deps, with 0 observed stale drafts.",
+    "group": "engineering",
+    "field": "agentic",
+    "home": "reports"
+  }
+}
