@@ -10,11 +10,12 @@ from .ledger import Ledger, Preview, Proposal, Stale
 from .model import INT64_MAX, INT64_MIN, Case, Rule, Verdict
 
 _MISSING = object()
-_SCALAR_TYPES = frozenset({str, int, bool, tuple, float, type(None)})
+_PRIMITIVE_EQ_TYPES = frozenset({str, int, bool, float, type(None)})
+_UNWRAPPED_TYPES = frozenset({str, int, bool, tuple, float, type(None)})
 
 # Type-dispatch caches avoid repeated dataclasses.fields() / ABC Mapping checks.
-# 0 = plain/unwrapped, 1 = dataclass, 2 = Mapping.
-_KIND_CACHE: dict[type, int] = {t: 0 for t in _SCALAR_TYPES}
+# 0 = plain/unwrapped, 1 = dataclass, 2 = Mapping, 3 = str subclass (e.g. StrEnum).
+_KIND_CACHE: dict[type, int] = {t: 0 for t in _UNWRAPPED_TYPES}
 _KIND_CACHE[dict] = 2
 _DC_FIELDS: dict[type, tuple[str, ...]] = {}
 
@@ -28,18 +29,65 @@ def _type_kind(cls: type) -> int:
         _DC_FIELDS[cls] = tuple(f.name for f in fields(cls))
     elif issubclass(cls, Mapping):
         kind = 2
+    elif issubclass(cls, str):
+        kind = 3
     else:
         kind = 0
     _KIND_CACHE[cls] = kind
     return kind
 
 
+def _valid_text(value: str) -> bool:
+    stripped = str.strip(value)
+    return bool(stripped) and stripped == value and "\0" not in value
+
+
 def _strict_eq(a: Any, b: Any) -> bool:
+    """Recursive type-and-value equality so 1 != True, 1 != 1.0, and 'DE' != StrEnum('DE')."""
     if a is b:
         return True
     if a is _MISSING or b is _MISSING:
         return False
-    return type(a) is type(b) and a == b
+    ta = type(a)
+    if ta is not type(b):
+        return False
+    if ta in _PRIMITIVE_EQ_TYPES:
+        return a == b
+    if ta is tuple or ta is list:
+        return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
+    if ta is set or ta is frozenset:
+        if len(a) != len(b):
+            return False
+        b_rem = list(b)
+        for x in a:
+            for idx, y in enumerate(b_rem):
+                if _strict_eq(x, y):
+                    b_rem.pop(idx)
+                    break
+            else:
+                return False
+        return True
+    kind = _KIND_CACHE.get(ta)
+    if kind is None:
+        kind = _type_kind(ta)
+    if kind == 1:
+        return all(_strict_eq(getattr(a, f), getattr(b, f)) for f in _DC_FIELDS[ta])
+    if kind == 2:
+        if len(a) != len(b):
+            return False
+        # Match both key types and value types even for Python-equal keys (e.g. 1 vs True).
+        b_items = list(b.items())
+        for ka, va in a.items():
+            matched = False
+            for idx, (kb, vb) in enumerate(b_items):
+                if _strict_eq(ka, kb) and _strict_eq(va, vb):
+                    b_items.pop(idx)
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    return a == b
 
 
 def facts_from(
@@ -51,9 +99,10 @@ def facts_from(
     """Project nested dataclass/dict scalars into Case facts (str or signed 64-bit int).
 
     - Preserves signed 64-bit int natively for Range predicates (raises on int overflow).
-    - Converts bool to 'true'/'false'; keeps nonempty trimmed str without NUL.
-    - Omits None, collections (tuples/lists/sets), and unsupported types (e.g. float) so
-      any policy rule referencing them routes to review rather than auto-approving.
+    - Converts bool to 'true'/'false'; keeps nonempty trimmed str and str subclasses
+      (including StrEnum) without NUL for both values and mapping keys.
+    - Omits None, collections (tuples/lists/sets), invalid text controls, and unsupported
+      types (e.g. float) so any rule referencing them routes to review rather than auto-approving.
     """
     facts: dict[str, str | int] = {}
 
@@ -62,7 +111,7 @@ def facts_from(
             return
         t = type(value)
         if t is str:
-            if prefix and value and not value[0].isspace() and not value[-1].isspace() and "\0" not in value:
+            if prefix and _valid_text(value):
                 facts[prefix] = value
             return
         if t is int:
@@ -75,18 +124,23 @@ def facts_from(
             if prefix:
                 facts[prefix] = "true" if value else "false"
             return
-        if t in _SCALAR_TYPES:
+        if t in _UNWRAPPED_TYPES:
             return
         kind = _KIND_CACHE.get(t)
         if kind is None:
             kind = _type_kind(t)
-        if kind == 1:
+        if kind == 3:
+            if prefix and _valid_text(value):
+                facts[prefix] = value
+        elif kind == 1:
             for name in _DC_FIELDS[t]:
                 walk(getattr(value, name), f"{prefix}.{name}" if prefix else name)
         elif kind == 2:
             for k, v in value.items():
-                if type(k) is str and k and not k[0].isspace() and not k[-1].isspace() and "\0" not in k:
-                    walk(v, f"{prefix}.{k}" if prefix else k)
+                tk = type(k)
+                if tk is str or isinstance(k, str):
+                    if _valid_text(k):
+                        walk(v, f"{prefix}.{k}" if prefix else k)
 
     walk(obj, "")
     if derived:
@@ -96,107 +150,156 @@ def facts_from(
     return facts
 
 
-def _resolve_path(root: Any, path: tuple[str, ...]) -> Any:
+# Typed hops: (0, attr_name) = attribute access, (1, map_key) = mapping item lookup.
+def _resolve_hops(root: Any, hops: tuple[tuple[int, Any], ...]) -> Any:
     cur = root
-    for part in path:
-        if cur is None:
+    for hop_kind, key in hops:
+        if cur is None or cur is _MISSING:
             return _MISSING
-        t = type(cur)
-        if t is dict:
-            cur = cur.get(part, _MISSING)
+        if hop_kind == 0:
+            cur = getattr(cur, key, _MISSING)
             if cur is _MISSING:
                 return _MISSING
         else:
-            kind = _KIND_CACHE.get(t)
-            if kind is None:
-                kind = _type_kind(t)
-            if kind == 2:
-                cur = cur.get(part, _MISSING)
-                if cur is _MISSING:
-                    return _MISSING
+            t = type(cur)
+            if t is dict:
+                cur = cur.get(key, _MISSING)
             else:
-                cur = getattr(cur, part, _MISSING)
-                if cur is _MISSING:
+                k = _KIND_CACHE.get(t)
+                if k is None:
+                    k = _type_kind(t)
+                if k != 2:
                     return _MISSING
+                cur = cur.get(key, _MISSING)
+            if cur is _MISSING:
+                return _MISSING
     return cur
 
 
 class _TrackedMapping:
-    __slots__ = ("_data", "_path", "_rec", "_seen")
+    __slots__ = ("_data", "_hops", "_rec", "_seen")
 
     def __init__(
         self,
         data: Mapping[str, Any],
-        path: tuple[str, ...],
+        hops: tuple[tuple[int, Any], ...],
         rec: Callable[[tuple], None],
         seen: set[tuple],
     ):
         self._data = data
-        self._path = path
+        self._hops = hops
         self._rec = rec
         self._seen = seen
 
-    def _record_key(self, key: str, raw: Any) -> None:
-        sig = ("key", self._path, key)
+    def _record_key(self, key: Any, raw: Any) -> None:
+        sig = ("key", self._hops, type(key), key)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("key", self._path, key, raw))
+            self._rec(("key", self._hops, key, raw))
 
-    def get(self, key: str, default: Any = None) -> Any:
-        raw = self._data.get(key, _MISSING)
+    def _record_key_type(self, key: Any, value_type: type) -> None:
+        sig = ("key_type", self._hops, type(key), key)
+        if sig not in self._seen:
+            self._seen.add(sig)
+            self._rec(("key_type", self._hops, key, value_type))
+
+    def _record_all(self) -> None:
+        sig = ("map_items", self._hops)
+        if sig not in self._seen:
+            self._seen.add(sig)
+            self._rec(("map_items", self._hops, tuple(self._data.items())))
+
+    def _wrap_value(self, key: Any, raw: Any) -> Any:
+        t = type(raw)
+        if t in _UNWRAPPED_TYPES:
+            self._record_key(key, raw)
+            return raw
+        kind = _KIND_CACHE.get(t)
+        if kind is None:
+            kind = _type_kind(t)
+        if kind == 1:
+            self._record_key_type(key, t)
+            return _TrackedView(raw, (*self._hops, (1, key)), self._rec, self._seen)
+        if kind == 2:
+            self._record_key_type(key, t)
+            return _TrackedMapping(raw, (*self._hops, (1, key)), self._rec, self._seen)
         self._record_key(key, raw)
+        return raw
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        raw = self._data.get(key, _MISSING)
         if raw is _MISSING:
+            self._record_key(key, _MISSING)
             return default
-        t = type(raw)
-        if t in _SCALAR_TYPES:
-            return raw
-        kind = _KIND_CACHE.get(t)
-        if kind is None:
-            kind = _type_kind(t)
-        if kind == 1:
-            return _TrackedView(raw, (*self._path, key), self._rec, self._seen)
-        if kind == 2:
-            return _TrackedMapping(raw, (*self._path, key), self._rec, self._seen)
-        return raw
+        return self._wrap_value(key, raw)
 
-    def __getitem__(self, key: str) -> Any:
+    def __getitem__(self, key: Any) -> Any:
         raw = self._data.get(key, _MISSING)
-        self._record_key(key, raw)
         if raw is _MISSING:
+            self._record_key(key, _MISSING)
             raise KeyError(key)
-        t = type(raw)
-        if t in _SCALAR_TYPES:
-            return raw
-        kind = _KIND_CACHE.get(t)
-        if kind is None:
-            kind = _type_kind(t)
-        if kind == 1:
-            return _TrackedView(raw, (*self._path, key), self._rec, self._seen)
-        if kind == 2:
-            return _TrackedMapping(raw, (*self._path, key), self._rec, self._seen)
-        return raw
+        return self._wrap_value(key, raw)
+
+    def __eq__(self, other: object) -> bool:
+        self._record_all()
+        if isinstance(other, _TrackedMapping):
+            other._record_all()
+            return self._data == other._data
+        return self._data == other
 
     def __contains__(self, key: object) -> bool:
         present = key in self._data
-        sig = ("has", self._path, key)
+        sig = ("has", self._hops, type(key), key)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("has", self._path, key, present))
+            self._rec(("has", self._hops, key, present))
         return present
+
+    def __bool__(self) -> bool:
+        nonempty = bool(self._data)
+        sig = ("map_bool", self._hops)
+        if sig not in self._seen:
+            self._seen.add(sig)
+            self._rec(("map_bool", self._hops, nonempty))
+        return nonempty
+
+    def __len__(self) -> int:
+        n = len(self._data)
+        sig = ("map_len", self._hops)
+        if sig not in self._seen:
+            self._seen.add(sig)
+            self._rec(("map_len", self._hops, n))
+        return n
+
+    def __iter__(self):
+        self._record_all()
+        return iter(self._data)
+
+    def keys(self):
+        self._record_all()
+        return self._data.keys()
+
+    def values(self):
+        self._record_all()
+        return tuple(self._wrap_value(k, v) for k, v in self._data.items())
+
+    def items(self):
+        self._record_all()
+        return tuple((k, self._wrap_value(k, v)) for k, v in self._data.items())
 
 
 class _TrackedView:
-    __slots__ = ("_t_obj", "_t_path", "_t_rec", "_t_seen", "_t_children")
+    __slots__ = ("_t_obj", "_t_hops", "_t_rec", "_t_seen", "_t_children")
 
     def __init__(
         self,
         obj: Any,
-        path: tuple[str, ...],
+        hops: tuple[tuple[int, Any], ...],
         rec: Callable[[tuple], None],
         seen: set[tuple],
     ):
         object.__setattr__(self, "_t_obj", obj)
-        object.__setattr__(self, "_t_path", path)
+        object.__setattr__(self, "_t_hops", hops)
         object.__setattr__(self, "_t_rec", rec)
         object.__setattr__(self, "_t_seen", seen)
         object.__setattr__(self, "_t_children", None)
@@ -204,58 +307,88 @@ class _TrackedView:
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("tracked record view is read-only")
 
+    def __bool__(self) -> bool:
+        truth = bool(self._t_obj)
+        sig = ("obj_bool", self._t_hops)
+        if sig not in self._t_seen:
+            self._t_seen.add(sig)
+            self._t_rec(("obj_bool", self._t_hops, truth))
+        return truth
+
+    def __eq__(self, other: object) -> bool:
+        sig = ("eq", self._t_hops)
+        if sig not in self._t_seen:
+            self._t_seen.add(sig)
+            self._t_rec(("attr", self._t_hops, self._t_obj))
+        if isinstance(other, _TrackedView):
+            osig = ("eq", other._t_hops)
+            if osig not in other._t_seen:
+                other._t_seen.add(osig)
+                other._t_rec(("attr", other._t_hops, other._t_obj))
+            return self._t_obj == other._t_obj
+        return self._t_obj == other
+
+    def _emit_type(self, hops: tuple[tuple[int, Any], ...], name: str, val_type: type) -> None:
+        sig = ("t", hops)
+        seen = self._t_seen
+        if sig in seen:
+            return
+        seen.add(sig)
+        if len(hops) == 1:
+            self._t_rec(("t1", name, val_type))
+        else:
+            self._t_rec(("type", hops, val_type))
+
+    def _emit_attr(self, hops: tuple[tuple[int, Any], ...], name: str, val: Any) -> None:
+        sig = ("a", hops)
+        seen = self._t_seen
+        if sig in seen:
+            return
+        seen.add(sig)
+        n = len(hops)
+        if n == 1:
+            self._t_rec(("a1", name, val))
+        elif n == 2 and hops[0][0] == 0:
+            self._t_rec(("a2", hops[0][1], name, val))
+        else:
+            self._t_rec(("attr", hops, val))
+
     def __getattr__(self, name: str) -> Any:
         children = self._t_children
         if children is not None:
             cached = children.get(name)
             if cached is not None:
                 return cached
-        val = getattr(self._t_obj, name)
-        path = self._t_path
+        val = getattr(self._t_obj, name, _MISSING)
+        hops = (*self._t_hops, (0, name))
+        if val is _MISSING:
+            if not (name.startswith("__") and name.endswith("__")):
+                self._emit_attr(hops, name, _MISSING)
+            raise AttributeError(name)
         t = type(val)
-        if t in _SCALAR_TYPES:
-            child = (*path, name)
-            sig = ("a", child)
-            seen = self._t_seen
-            if sig not in seen:
-                seen.add(sig)
-                n = len(child)
-                if n == 1:
-                    self._t_rec(("a1", name, val))
-                elif n == 2:
-                    self._t_rec(("a2", child[0], name, val))
-                else:
-                    self._t_rec(("attr", child, val))
+        if t in _UNWRAPPED_TYPES:
+            self._emit_attr(hops, name, val)
             return val
         kind = _KIND_CACHE.get(t)
         if kind is None:
             kind = _type_kind(t)
-        child = (*path, name)
         if kind == 1:
-            wrapped = _TrackedView(val, child, self._t_rec, self._t_seen)
+            self._emit_type(hops, name, t)
+            wrapped = _TrackedView(val, hops, self._t_rec, self._t_seen)
             if children is None:
                 children = {}
                 object.__setattr__(self, "_t_children", children)
             children[name] = wrapped
             return wrapped
         if kind == 2:
-            wrapped = _TrackedMapping(val, child, self._t_rec, self._t_seen)
+            self._emit_type(hops, name, t)
+            wrapped = _TrackedMapping(val, hops, self._t_rec, self._t_seen)
             if children is None:
                 children = {}
                 object.__setattr__(self, "_t_children", children)
             children[name] = wrapped
             return wrapped
-        sig = ("a", child)
-        seen = self._t_seen
-        if sig not in seen:
-            seen.add(sig)
-            n = len(child)
-            if n == 1:
-                self._t_rec(("a1", name, val))
-            elif n == 2:
-                self._t_rec(("a2", child[0], name, val))
-            else:
-                self._t_rec(("attr", child, val))
+        self._emit_attr(hops, name, val)
         return val
 
 
@@ -312,6 +445,22 @@ class TypedRender:
     values: dict[str, Any]
 
 
+def _resolve_mapping(record: Any, hops: tuple[tuple[int, Any], ...]) -> Any:
+    if len(hops) == 1 and hops[0][0] == 0:
+        m = getattr(record, hops[0][1], _MISSING)
+    else:
+        m = _resolve_hops(record, hops)
+    if m is _MISSING or m is None:
+        return _MISSING
+    t = type(m)
+    if t is dict:
+        return m
+    k = _KIND_CACHE.get(t)
+    if k is None:
+        k = _type_kind(t)
+    return m if k == 2 else _MISSING
+
+
 class _Pipeline:
     def __init__(self, output: str, steps: dict[str, Callable[[StepContext], Any]]):
         if output not in steps or not all(callable(fn) for fn in steps.values()):
@@ -353,54 +502,67 @@ class _Pipeline:
 
         def valid(entry: tuple) -> bool:
             kind = entry[0]
-            if kind == "a1":
-                cur = getattr(record, entry[1], _MISSING)
-                old = entry[2]
-                return cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)
-            if kind == "a2":
-                c1 = getattr(record, entry[1], _MISSING)
-                if c1 is _MISSING or c1 is None:
-                    cur = _MISSING
-                elif type(c1) is dict:
-                    cur = c1.get(entry[2], _MISSING)
-                else:
-                    cur = getattr(c1, entry[2], _MISSING)
-                old = entry[3]
-                return cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)
-            if kind == "meta":
-                cur = meta[entry[1]]
-                old = entry[2]
-                return cur is old or (type(cur) is type(old) and cur == old)
-            if kind == "step":
-                cur = visit(entry[1])
-                old = entry[2]
-                return cur is old or (type(cur) is type(old) and cur == old)
             if kind == "attr":
-                return _strict_eq(_resolve_path(record, entry[1]), entry[2])
-            if kind == "key":
-                path = entry[1]
-                m = getattr(record, path[0], _MISSING) if len(path) == 1 else _resolve_path(record, path)
-                if type(m) is dict:
-                    cur = m.get(entry[2], _MISSING)
-                elif m is _MISSING or m is None:
-                    cur = _MISSING
+                hops, old = entry[1], entry[2]
+                if not hops:
+                    return _strict_eq(record, old)
+                parent = _resolve_hops(record, hops[:-1])
+                if parent is _MISSING or parent is None:
+                    return False
+                hop_kind, key = hops[-1]
+                if hop_kind == 0:
+                    cur = getattr(parent, key, _MISSING)
                 else:
-                    k = _KIND_CACHE.get(type(m))
-                    if k is None:
-                        k = _type_kind(type(m))
-                    cur = m.get(entry[2], _MISSING) if k == 2 else _MISSING
-                return _strict_eq(cur, entry[3])
+                    t = type(parent)
+                    if t is dict:
+                        cur = parent.get(key, _MISSING)
+                    else:
+                        k = _KIND_CACHE.get(t)
+                        if k is None:
+                            k = _type_kind(t)
+                        if k != 2:
+                            return False
+                        cur = parent.get(key, _MISSING)
+                return _strict_eq(cur, old)
+            if kind == "type":
+                cur = _resolve_hops(record, entry[1])
+                return cur is not _MISSING and type(cur) is entry[2]
+            if kind == "obj_bool":
+                cur = _resolve_hops(record, entry[1])
+                if cur is _MISSING:
+                    return False
+                return bool(cur) is entry[2]
+            if kind == "key":
+                m = _resolve_mapping(record, entry[1])
+                if m is _MISSING:
+                    return False
+                return _strict_eq(m.get(entry[2], _MISSING), entry[3])
+            if kind == "key_type":
+                m = _resolve_mapping(record, entry[1])
+                if m is _MISSING:
+                    return False
+                cur = m.get(entry[2], _MISSING)
+                return cur is not _MISSING and type(cur) is entry[3]
             if kind == "has":
-                path = entry[1]
-                m = getattr(record, path[0], _MISSING) if len(path) == 1 else _resolve_path(record, path)
-                if type(m) is dict:
-                    return (entry[2] in m) is entry[3]
-                if m is _MISSING or m is None:
-                    return False is entry[3]
-                k = _KIND_CACHE.get(type(m))
-                if k is None:
-                    k = _type_kind(type(m))
-                return ((entry[2] in m) if k == 2 else False) is entry[3]
+                m = _resolve_mapping(record, entry[1])
+                if m is _MISSING:
+                    return False
+                return (entry[2] in m) is entry[3]
+            if kind == "map_bool":
+                m = _resolve_mapping(record, entry[1])
+                if m is _MISSING:
+                    return False
+                return bool(m) is entry[2]
+            if kind == "map_len":
+                m = _resolve_mapping(record, entry[1])
+                if m is _MISSING:
+                    return False
+                return len(m) == entry[2]
+            if kind == "map_items":
+                m = _resolve_mapping(record, entry[1])
+                if m is _MISSING:
+                    return False
+                return _strict_eq(tuple(m.items()), entry[2])
             raise ValueError(f"unknown read kind {kind!r}")
 
         def visit(name: str) -> Any:
@@ -422,31 +584,42 @@ class _Pipeline:
                         if kind == "a1":
                             cur = getattr(record, entry[1], _MISSING)
                             old = entry[2]
-                            if not (cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)):
-                                reusable = False
-                                break
+                            if cur is not old:
+                                tc = type(cur)
+                                if tc is not type(old) or (
+                                    not (cur == old) if tc in _PRIMITIVE_EQ_TYPES else not _strict_eq(cur, old)
+                                ):
+                                    reusable = False
+                                    break
                         elif kind == "a2":
                             c1 = getattr(record, entry[1], _MISSING)
                             if c1 is _MISSING or c1 is None:
-                                cur = _MISSING
-                            elif type(c1) is dict:
-                                cur = c1.get(entry[2], _MISSING)
-                            else:
-                                cur = getattr(c1, entry[2], _MISSING)
+                                reusable = False
+                                break
+                            cur = getattr(c1, entry[2], _MISSING)
                             old = entry[3]
-                            if not (cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)):
+                            if cur is not old:
+                                tc = type(cur)
+                                if tc is not type(old) or (
+                                    not (cur == old) if tc in _PRIMITIVE_EQ_TYPES else not _strict_eq(cur, old)
+                                ):
+                                    reusable = False
+                                    break
+                        elif kind == "t1":
+                            cur = getattr(record, entry[1], _MISSING)
+                            if cur is _MISSING or type(cur) is not entry[2]:
                                 reusable = False
                                 break
                         elif kind == "meta":
                             cur = meta[entry[1]]
                             old = entry[2]
-                            if not (cur is old or (type(cur) is type(old) and cur == old)):
+                            if cur is not old and not _strict_eq(cur, old):
                                 reusable = False
                                 break
                         elif kind == "step":
                             cur = visit(entry[1])
                             old = entry[2]
-                            if not (cur is old or (type(cur) is type(old) and cur == old)):
+                            if cur is not old and not _strict_eq(cur, old):
                                 reusable = False
                                 break
                         elif not valid(entry):

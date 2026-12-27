@@ -155,7 +155,7 @@ def decide(case: Case, rules: Iterable[Rule], today: str) -> Verdict:
                     # Non-integer evidence on a numeric predicate is ambiguous, not falsified.
                     missing.add(k)
             else:
-                if type(val) is str:
+                if isinstance(val, str):
                     if val != cond:
                         falsified = True
                         break

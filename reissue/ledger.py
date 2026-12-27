@@ -179,7 +179,7 @@ def _possible(facts: dict, when: dict) -> bool:
             if type(val) is int and not cond.contains(val):
                 return False
         else:
-            if type(val) is str and val != cond:
+            if isinstance(val, str) and val != cond:
                 return False
     return True
 
