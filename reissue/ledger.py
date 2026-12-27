@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 
-from .model import INT64_MAX, INT64_MIN, Case, Range, Rule, Verdict, day, decide, label
+from .model import INT64_MAX, INT64_MIN, Case, Range, Rule, Verdict, _raw_str, day, decide, label
 
 
 class Stale(RuntimeError):
@@ -83,7 +83,7 @@ def _json(value):
 def _encode_rule(rule: Rule) -> dict:
     data = asdict(rule)
     data["when"] = {
-        k: {"low": v.low, "high": v.high} if isinstance(v, Range) else v
+        _raw_str(k): {"low": v.low, "high": v.high} if isinstance(v, Range) else _raw_str(v)
         for k, v in rule.when.items()
     }
     return data
@@ -98,14 +98,20 @@ def _decode_rule(data: dict) -> Rule:
 
 
 def _policy(rules):
-    # Copy the mappings too, so the blob and the objects evaluated agree.
+    # Copy and canonicalize text subtypes to plain str so preview, JSON, and SQLite agree.
     by_key = {}
     for rule in rules:
-        if rule.key in by_key:
+        rkey = _raw_str(rule.key)
+        if rkey in by_key:
             raise ValueError(f"duplicate rule {rule.key}")
-        by_key[rule.key] = Rule(
-            rule.key, rule.kind, rule.outcome, dict(rule.when),
-            rule.start, rule.end, rule.priority, rule.since, rule.until,
+        when = {
+            _raw_str(k): v if isinstance(v, Range) else _raw_str(v)
+            for k, v in rule.when.items()
+        }
+        by_key[rkey] = Rule(
+            rkey, _raw_str(rule.kind), _raw_str(rule.outcome), when,
+            _raw_str(rule.start), _raw_str(rule.end), rule.priority,
+            _raw_str(rule.since), _raw_str(rule.until),
         )
     return tuple(by_key[k] for k in sorted(by_key))
 
@@ -248,14 +254,17 @@ class Ledger:
 
     def _proposal_meta(self, key):
         row = self._db.execute(
-            "SELECT key, kind, event_day, owner, version, verdict, closed FROM work WHERE key=?",
+            "SELECT key, kind, event_day, owner, version, verdict, closed, facts FROM work WHERE key=?",
             (label(key),),
         ).fetchone()
         if row is None:
             raise KeyError(key)
         v = json.loads(row["verdict"])
         verdict = Verdict(v["outcome"], v["reason"], tuple(v["rules"]), tuple(v["missing"]))
-        return (row["key"], row["kind"], row["event_day"], row["owner"], row["version"], verdict, bool(row["closed"]))
+        return (
+            row["key"], row["kind"], row["event_day"], row["owner"],
+            row["version"], verdict, bool(row["closed"]), row["facts"],
+        )
 
     def _proposal_meta_many(self, keys):
         key_list = [label(k) for k in keys]
@@ -267,13 +276,14 @@ class Ledger:
             chunk = key_list[start : start + 500]
             placeholders = ",".join("?" for _ in chunk)
             for row in self._db.execute(
-                f"SELECT key, kind, event_day, owner, version, verdict, closed FROM work WHERE key IN ({placeholders})",
+                f"SELECT key, kind, event_day, owner, version, verdict, closed, facts FROM work WHERE key IN ({placeholders})",
                 chunk,
             ):
                 v = json.loads(row["verdict"])
                 verdict = Verdict(v["outcome"], v["reason"], tuple(v["rules"]), tuple(v["missing"]))
                 out[row["key"]] = (
-                    row["key"], row["kind"], row["event_day"], row["owner"], row["version"], verdict, bool(row["closed"])
+                    row["key"], row["kind"], row["event_day"], row["owner"],
+                    row["version"], verdict, bool(row["closed"]), row["facts"],
                 )
         return out
 
@@ -290,14 +300,18 @@ class Ledger:
         )]
 
     def _index(self, case, shape):
-        self._db.execute("INSERT OR IGNORE INTO fields VALUES (?,?)", (case.kind, shape))
+        ckind = _raw_str(case.kind)
+        con = _raw_str(case.on)
+        ckey = _raw_str(case.key)
+        self._db.execute("INSERT OR IGNORE INTO fields VALUES (?,?)", (ckind, shape))
         str_rows = []
         num_rows = []
         for k, v in case.facts.items():
+            rk = _raw_str(k)
             if type(v) is int:
-                num_rows.append((case.kind, k, v, case.on, case.key))
+                num_rows.append((ckind, rk, v, con, ckey))
             else:
-                str_rows.append((case.kind, k, v, case.on, case.key))
+                str_rows.append((ckind, rk, _raw_str(v), con, ckey))
         if str_rows:
             self._db.executemany("INSERT INTO postings VALUES (?,?,?,?,?)", str_rows)
         if num_rows:
@@ -305,14 +319,19 @@ class Ledger:
 
     def _save(self, case, verdict, epoch, revision, event):
         v = _json(asdict(verdict))
+        ckey = _raw_str(case.key)
+        ckind = _raw_str(case.kind)
+        con = _raw_str(case.on)
+        cowner = _raw_str(case.owner)
         if event in ("initial", "added", "facts"):
-            # Tag integer keys with a leading NUL (forbidden in label()) so string and
-            # integer fact shapes never collide and mismatched types still route to review.
-            shape = _json(sorted(f"\0{k}" if type(val) is int else k for k, val in case.facts.items()))
-            values = (case.kind, case.on, shape, _json(case.facts), case.owner, epoch, v, case.key)
+            # Tag integer keys with a leading NUL (forbidden in label()) using raw text so
+            # (str, Enum) keys agree with SQLite/JSON serialization.
+            raw_facts = {_raw_str(k): val if type(val) is int else _raw_str(val) for k, val in case.facts.items()}
+            shape = _json(sorted(f"\0{k}" if type(val) is int else k for k, val in raw_facts.items()))
+            values = (ckind, con, shape, _json(raw_facts), cowner, epoch, v, ckey)
             if event == "facts":
-                self._db.execute("DELETE FROM postings WHERE item=?", (case.key,))
-                self._db.execute("DELETE FROM num_postings WHERE item=?", (case.key,))
+                self._db.execute("DELETE FROM postings WHERE item=?", (ckey,))
+                self._db.execute("DELETE FROM num_postings WHERE item=?", (ckey,))
                 self._db.execute("""UPDATE work SET kind=?,event_day=?,shape=?,facts=?,
                                     owner=?,version=?,verdict=? WHERE key=?""", values)
             else:
@@ -322,12 +341,12 @@ class Ledger:
             self._index(case, shape)
         else:
             self._db.execute("UPDATE work SET owner=?,version=?,verdict=?,closed=? WHERE key=?",
-                             (case.owner, epoch, v, event == "finished", case.key))
+                             (cowner, epoch, v, event == "finished", ckey))
             if event == "finished":
-                self._db.execute("DELETE FROM postings WHERE item=?", (case.key,))
-                self._db.execute("DELETE FROM num_postings WHERE item=?", (case.key,))
+                self._db.execute("DELETE FROM postings WHERE item=?", (ckey,))
+                self._db.execute("DELETE FROM num_postings WHERE item=?", (ckey,))
         self._db.execute("INSERT INTO history VALUES (?,?,?,?,?,?)",
-                         (case.key, epoch, revision, event, case.owner, v))
+                         (ckey, epoch, revision, event, cowner, v))
 
     def load(self, cases, rules, today):
         policy = _policy(rules)
@@ -360,40 +379,42 @@ class Ledger:
                   self._db.execute("SELECT shape FROM fields WHERE kind=?", (rule.kind,))]
 
         def cost(field):
+            rfield = _raw_str(field)
             cond = rule.when[field]
             if isinstance(cond, Range):
                 clause, vals = _range_clause(cond)
                 known = self._db.execute(
                     f"""SELECT count(*) FROM num_postings
                         WHERE kind=? AND field=? AND {clause} AND event_day BETWEEN ? AND ?""",
-                    (rule.kind, field, *vals, rule.start, rule.end),
+                    (rule.kind, rfield, *vals, rule.start, rule.end),
                 ).fetchone()[0]
-                shape_key = f"\0{field}"
+                shape_key = f"\0{rfield}"
             else:
                 known = self._db.execute("""SELECT count(*) FROM postings
                     WHERE kind=? AND field=? AND value=? AND event_day BETWEEN ? AND ?""",
-                    (rule.kind, field, cond, rule.start, rule.end)).fetchone()[0]
-                shape_key = field
+                    (rule.kind, rfield, _raw_str(cond), rule.start, rule.end)).fetchone()[0]
+                shape_key = rfield
             return known + sum(self._db.execute("""SELECT count(*) FROM work WHERE closed=0
                 AND kind=? AND shape=? AND event_day BETWEEN ? AND ?""",
                 (rule.kind, shape, rule.start, rule.end)).fetchone()[0]
                 for shape, keys in shapes if shape_key not in keys)
 
         field = min(rule.when, key=cost) if len(rule.when) > 1 else next(iter(rule.when))
+        rfield = _raw_str(field)
         cond = rule.when[field]
         if isinstance(cond, Range):
             clause, vals = _range_clause(cond, "p.")
             yield from self._db.execute(
                 f"""SELECT w.* FROM num_postings p JOIN work w ON w.key=p.item
                     WHERE p.kind=? AND p.field=? AND {clause} AND p.event_day BETWEEN ? AND ?""",
-                (rule.kind, field, *vals, rule.start, rule.end),
+                (rule.kind, rfield, *vals, rule.start, rule.end),
             )
-            shape_key = f"\0{field}"
+            shape_key = f"\0{rfield}"
         else:
             yield from self._db.execute("""SELECT w.* FROM postings p JOIN work w ON w.key=p.item
                 WHERE p.kind=? AND p.field=? AND p.value=? AND p.event_day BETWEEN ? AND ?""",
-                (rule.kind, field, cond, rule.start, rule.end))
-            shape_key = field
+                (rule.kind, rfield, _raw_str(cond), rule.start, rule.end))
+            shape_key = rfield
         for shape, keys in shapes:
             if shape_key not in keys:
                 yield from self._db.execute("""SELECT * FROM work WHERE closed=0 AND kind=?

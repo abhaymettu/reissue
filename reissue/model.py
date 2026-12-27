@@ -14,11 +14,16 @@ def day(value: str) -> str:
     return value
 
 
+def _raw_str(value: str) -> str:
+    return value if type(value) is str else str.__str__(value)
+
+
 def label(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"expected a nonempty trimmed string, got {value!r}")
-    stripped = value.strip()
-    if not stripped or value != stripped or "\0" in value:
+    raw = _raw_str(value)
+    stripped = raw.strip()
+    if not stripped or raw != stripped or "\0" in raw:
         raise ValueError(f"expected a nonempty trimmed string, got {value!r}")
     return value
 
@@ -172,11 +177,11 @@ def decide(case: Case, rules: Iterable[Rule], today: str) -> Verdict:
     if not possible:
         return Verdict("review", "no applicable rule")
     decisive = [(r, m) for r, m in possible if best is None or r.priority >= best]
-    keys = tuple(sorted(r.key for r, _ in decisive))
-    unknown = tuple(sorted({key for _, missing in decisive for key in missing}))
+    keys = tuple(sorted(_raw_str(r.key) for r, _ in decisive))
+    unknown = tuple(sorted({_raw_str(key) for _, missing in decisive for key in missing}))
     if unknown:
         return Verdict("review", "missing facts", keys, unknown)
-    outcomes = {r.outcome for r, _ in decisive}
+    outcomes = {_raw_str(r.outcome) for r, _ in decisive}
     if len(outcomes) > 1:
         return Verdict("review", "conflicting rules", keys)
     outcome = outcomes.pop()

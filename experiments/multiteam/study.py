@@ -399,7 +399,7 @@ class _RivalMultiTeamBase:
         return self.db.get(key)
 
     def draft(self, key: str) -> Any:
-        _k, _kind, _day, _owner, _ver, verdict, closed = self.db._proposal_meta(key)
+        _k, _kind, _day, _owner, _ver, verdict, closed, _facts = self.db._proposal_meta(key)
         if closed:
             raise Stale("cannot draft a completed action")
         cache = self._caches.setdefault(key, {})

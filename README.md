@@ -19,7 +19,7 @@ One new storm waiver arrives while four cancellations sit in the ledger. Complet
 
 **Index the open question, not the pages read.** Saving documents an agent consulted misses a newly added exception. Reissue indexes open case facts (exact strings, `StrEnum` subtypes, and signed 64-bit integer `Range` bounds) alongside missing-fact shapes, running `27.4×` faster than full replay on seven narrow edits in a [10,000-case synthetic ledger](docs/results.md).
 
-**Track step dependencies automatically.** Register preexisting frozen dataclasses across teams with `Adapter.bind(...)` and let steps read `ctx.record` directly. Across three heterogeneous workflows (1,200 open records), `Adapter.bind` took **29 LOC** of client code with **0 manual dependency branches** versus **155 LOC** and **11 duplicated branches** for a matched explicit-dependency rival, with **0 stale drafts** through policy cutovers and code revisions ([details](docs/results.md)).
+**Track step dependencies automatically.** Register preexisting frozen dataclasses across teams with `Adapter.bind(...)` and let steps read `ctx.record` directly. Across three heterogeneous workflows (1,200 open records), `Adapter.bind` took **29 LOC** of client code with **0 manual dependency branches** versus **155 LOC** and **11 counted conditional branches** for a matched explicit-dependency rival, with **0 observed stale drafts** in the benchmark ([details](docs/results.md)).
 
 **Preview once, approve atomically, block stale completions.** `preview()` rehearses draft updates without mutating live work. `approve()` recomputes the diff under a SQLite write lock against the preview token. `finish()` rejects any worker carrying a superseded version with `Stale` and routes ambiguous or conflicting cases to `review`.
 
@@ -99,9 +99,9 @@ Reissue enforces its stale-action boundary at the SQLite transaction. It does no
 <details>
 <summary>Record contract, storage, and performance trade-offs</summary>
 
-- **Record contract:** pass frozen dataclasses or copy-on-write records via `app.revise(record, version)` rather than mutating attached records in place. Step functions must read changing inputs through `ctx.record`, `ctx.step(...)`, and `ctx.{key,on,owner,outcome,rules,reason}`.
-- **Persistence:** proposals, policy revisions, versions, and audit history persist in SQLite; step caches live in process memory. After a process restart, call `app.attach(records)` to reconnect domain records.
-- **When simpler wins:** on cheap single-step formatting, whole-draft recomputation is simpler and faster; on policy changes affecting nearly every open case, index selection adds overhead over a full scan; on cold startup (`1.46×`) and cold restart (`1.37×–2.28×`), initial reflection and read-trace recording cost more than hand-written extractors. Full numbers live in [docs/results.md](docs/results.md).
+- **Record contract:** pass frozen dataclasses or copy-on-write records via `app.revise(record, version)` rather than mutating attached records in place. Step functions must return concrete values (not tracked `ctx.record` views) and read changing inputs through `ctx.record`, `ctx.step(...)`, and `ctx.{key,on,owner,outcome,rules,reason}`.
+- **Persistence:** proposals, policy revisions, versions, and audit history persist in SQLite; step caches live in process memory. After a restart or another worker's `revise()`, call `app.attach(records)` with the latest records (stale attachments raise `Stale`).
+- **When simpler wins:** on cheap domestic formatting, whole-draft recomputation is faster (`1.03×` ongoing wall / `1.15×` CPU); on policy changes affecting nearly every open case, index selection adds overhead over a full scan; on cold startup (`1.46×`) and cold restart (`1.35×–2.28×` across workloads), initial reflection and read-trace recording cost more than hand-written extractors. Full numbers live in [docs/results.md](docs/results.md).
 
 </details>
 
@@ -111,7 +111,7 @@ Run from the repository root with Python 3.11+ (Node.js is only needed for `exam
 
 | Check | Expect |
 | --- | --- |
-| `python3 -m unittest discover` | `Ran 57 tests ... OK` |
+| `python3 -m unittest discover` | `Ran 58 tests ... OK` |
 | `python3 -m reissue demo` | `Approved · old ORD-7 proposal blocked` |
 | `python3 -m examples.retail` | Expires holiday exception, keeps closed exchange |
 | `python3 -m examples.handoff` | Python blocks stale v1; Node.js finishes v3 |

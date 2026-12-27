@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, Iterable
 
-from .ledger import Ledger, Preview, Proposal, Stale
-from .model import INT64_MAX, INT64_MIN, Case, Rule, Verdict
+from .ledger import Ledger, Preview, Proposal, Stale, _json
+from .model import INT64_MAX, INT64_MIN, Case, Rule, Verdict, _raw_str
 
 _MISSING = object()
 _PRIMITIVE_EQ_TYPES = frozenset({str, int, bool, float, type(None)})
@@ -70,8 +70,27 @@ def _is_deeply_immutable(val: Any) -> bool:
 
 
 def _valid_text(value: str) -> bool:
-    stripped = str.strip(value)
-    return bool(stripped) and stripped == value and "\0" not in value
+    raw = _raw_str(value)
+    stripped = raw.strip()
+    return bool(stripped) and stripped == raw and "\0" not in raw
+
+
+def _contains_tracked_proxy(val: Any) -> bool:
+    t = type(val)
+    if t in _IMMUTABLE_SCALARS:
+        return False
+    if t is _TrackedView or t is _TrackedMapping:
+        return True
+    if t is tuple or t is list or t is set or t is frozenset:
+        return any(_contains_tracked_proxy(x) for x in val)
+    kind = _KIND_CACHE.get(t)
+    if kind is None:
+        kind = _type_kind(t)
+    if kind == 1:
+        return any(_contains_tracked_proxy(getattr(val, f)) for f in _DC_FIELDS[t])
+    if kind == 2:
+        return any(_contains_tracked_proxy(k) or _contains_tracked_proxy(v) for k, v in val.items())
+    return False
 
 
 def _strict_eq(a: Any, b: Any) -> bool:
@@ -107,18 +126,11 @@ def _strict_eq(a: Any, b: Any) -> bool:
     if kind == 2:
         if len(a) != len(b):
             return False
-        # Match both key types and value types even for Python-equal keys (e.g. 1 vs True).
-        b_items = list(b.items())
-        for ka, va in a.items():
-            matched = False
-            for idx, (kb, vb) in enumerate(b_items):
-                if _strict_eq(ka, kb) and _strict_eq(va, vb):
-                    b_items.pop(idx)
-                    matched = True
-                    break
-            if not matched:
-                return False
-        return True
+        # Preserve insertion order as well as key/value types (Python 3.7+ dicts are ordered).
+        return all(
+            _strict_eq(ka, kb) and _strict_eq(va, vb)
+            for (ka, va), (kb, vb) in zip(a.items(), b.items())
+        )
     return a == b
 
 
@@ -138,6 +150,11 @@ def facts_from(
     """
     facts: dict[str, str | int] = {}
 
+    def _put(path: str, val: str | int) -> None:
+        if path in facts:
+            raise ValueError(f"conflicting fact path {path!r}")
+        facts[path] = val
+
     def walk(value: Any, prefix: str) -> None:
         if value is None or prefix in exclude:
             return
@@ -146,17 +163,17 @@ def facts_from(
             if prefix:
                 stripped = value.strip()
                 if stripped and stripped == value and "\0" not in value:
-                    facts[prefix] = value
+                    _put(prefix, value)
             return
         if t is int:
             if not INT64_MIN <= value <= INT64_MAX:
                 raise ValueError(f"{prefix}: integer {value} outside signed 64-bit range")
             if prefix:
-                facts[prefix] = value
+                _put(prefix, value)
             return
         if t is bool:
             if prefix:
-                facts[prefix] = "true" if value else "false"
+                _put(prefix, "true" if value else "false")
             return
         if t in _UNWRAPPED_TYPES:
             return
@@ -165,7 +182,7 @@ def facts_from(
             kind = _type_kind(t)
         if kind == 3:
             if prefix and _valid_text(value):
-                facts[prefix] = value
+                _put(prefix, value)
         elif kind == 1:
             if prefix:
                 for name in _DC_FIELDS[t]:
@@ -182,7 +199,8 @@ def facts_from(
                     if stripped and stripped == k and "\0" not in k:
                         walk(v, f"{prefix}.{k}" if prefix else k)
                 elif isinstance(k, str) and _valid_text(k):
-                    walk(v, f"{prefix}.{k}" if prefix else k)
+                    rk = _raw_str(k)
+                    walk(v, f"{prefix}.{rk}" if prefix else rk)
 
     walk(obj, "")
     if derived:
@@ -392,18 +410,19 @@ class _TrackedView:
         if val is _MISSING:
             if not (name.startswith("__") and name.endswith("__")):
                 if depth == 0:
-                    if name not in seen:
-                        seen.add(name)
+                    sig = ("a1", name)
+                    if sig not in seen:
+                        seen.add(sig)
                         self._t_rec(("a1", name, _MISSING))
                 elif depth == 1:
                     parent = self._t_parent
-                    sig = (parent, name)
+                    sig = ("a2", parent, name)
                     if sig not in seen:
                         seen.add(sig)
                         self._t_rec(("a2", parent, name, _MISSING))
                 else:
                     hops = (*self._t_hops, (0, name))
-                    sig = ("a", hops)
+                    sig = ("attr", hops)
                     if sig not in seen:
                         seen.add(sig)
                         self._t_rec(("attr", hops, _MISSING))
@@ -411,18 +430,19 @@ class _TrackedView:
         t = type(val)
         if t in _UNWRAPPED_TYPES:
             if depth == 0:
-                if name not in seen:
-                    seen.add(name)
+                sig = ("a1", name)
+                if sig not in seen:
+                    seen.add(sig)
                     self._t_rec(("a1", name, val))
             elif depth == 1:
                 parent = self._t_parent
-                sig = (parent, name)
+                sig = ("a2", parent, name)
                 if sig not in seen:
                     seen.add(sig)
                     self._t_rec(("a2", parent, name, val))
             else:
                 hops = (*self._t_hops, (0, name))
-                sig = ("a", hops)
+                sig = ("attr", hops)
                 if sig not in seen:
                     seen.add(sig)
                     self._t_rec(("attr", hops, val))
@@ -471,18 +491,19 @@ class _TrackedView:
             return wrapped
         # Other leaf object (e.g. StrEnum, custom str subclass, list, frozenset, custom object)
         if depth == 0:
-            if name not in seen:
-                seen.add(name)
+            sig = ("a1", name)
+            if sig not in seen:
+                seen.add(sig)
                 self._t_rec(("a1", name, val))
         elif depth == 1:
             parent = self._t_parent
-            sig = (parent, name)
+            sig = ("a2", parent, name)
             if sig not in seen:
                 seen.add(sig)
                 self._t_rec(("a2", parent, name, val))
         else:
             hops = (*self._t_hops, (0, name))
-            sig = ("a", hops)
+            sig = ("attr", hops)
             if sig not in seen:
                 seen.add(sig)
                 self._t_rec(("attr", hops, val))
@@ -789,6 +810,10 @@ class _Pipeline:
                         read_step,
                     )
                     res = fn(ctx)
+                    if _contains_tracked_proxy(res):
+                        raise TypeError(
+                            f"step {name!r} returned a tracked record view; extract concrete values instead"
+                        )
                     trace = _StepTrace(
                         fn=fn,
                         result=res,
@@ -831,7 +856,7 @@ class TeamSpec:
     key_of: Callable[[Any], str]
     date_of: Callable[[Any], str]
     owner_of: Callable[[Any], str]
-    set_owner: Callable[[Any, str], Any]
+    set_owner: Callable[[Any, str], Any] | None
     output: str
     steps: dict[str, Callable[[StepContext], Any]]
     derived_facts: Callable[[Any], dict[str, str | int]] | None = None
@@ -854,9 +879,9 @@ class TeamSpec:
     ) -> "TeamSpec":
         """Build a TeamSpec from dataclass field names without writing lambda boilerplate.
 
-        Any field name passed for ``key``, ``on``, or ``owner`` is automatically excluded
-        from ``facts_from()`` so identifiers and assignees never leak into rule postings.
-        ``output`` defaults to the final step in ``steps``.
+        Any field name passed for ``key``, ``on``, or ``owner`` must exist on ``record_type``
+        and is automatically excluded from ``facts_from()`` so identifiers and assignees never
+        leak into rule postings. ``output`` defaults to the final step in ``steps``.
         """
         if not is_dataclass(record_type):
             raise TypeError(f"{record_type!r} must be a dataclass")
@@ -884,21 +909,15 @@ class TeamSpec:
             date_of = on
 
         if isinstance(owner, str):
-            if owner in dc_field_names:
-                owner_field = owner
-                owner_of: Callable[[Any], str] = lambda r, _f=owner_field: getattr(r, _f)
-                auto_exclude.add(owner_field)
-                if set_owner is None:
-                    set_owner = lambda r, new_owner, _f=owner_field: replace(r, **{_f: new_owner})
-            else:
-                static_owner = owner
-                owner_of = lambda r, _o=static_owner: _o
-                if set_owner is None:
-                    set_owner = lambda r, _new_owner: r
+            if owner not in dc_field_names:
+                raise ValueError(f"{record_type.__name__} has no field {owner!r}")
+            owner_field = owner
+            owner_of: Callable[[Any], str] = lambda r, _f=owner_field: getattr(r, _f)
+            auto_exclude.add(owner_field)
+            if set_owner is None:
+                set_owner = lambda r, new_owner, _f=owner_field: replace(r, **{_f: new_owner})
         else:
             owner_of = owner
-            if set_owner is None:
-                set_owner = lambda r, _new_owner: r
 
         out_name = output if output is not None else next(reversed(steps))
         return cls(
@@ -915,6 +934,11 @@ class TeamSpec:
         )
 
 
+def _canonical_facts_json(case: Case) -> str:
+    raw = {_raw_str(k): v if type(v) is int else _raw_str(v) for k, v in case.facts.items()}
+    return _json(raw)
+
+
 class Adapter:
     """Reusable multi-team runner over one SQLite Ledger with typed read-traced reuse."""
 
@@ -924,6 +948,8 @@ class Adapter:
         self._by_type: dict[type, TeamSpec] = {}
         self._pipelines: dict[str, _Pipeline] = {}
         self._records: dict[str, Any] = {}
+        # Cache projected (rec_obj, kind, event_day, owner, facts_json) to detect stale attachments.
+        self._record_sig: dict[str, tuple[Any, str, str, str, str]] = {}
 
     def __enter__(self) -> "Adapter":
         return self
@@ -934,7 +960,12 @@ class Adapter:
     def close(self) -> None:
         self.db.close()
 
-    def register(self, spec: TeamSpec) -> None:
+    def register(self, spec: TeamSpec, *, replace_existing: bool = False) -> None:
+        if not replace_existing:
+            if spec.kind in self._by_kind:
+                raise ValueError(f"kind {spec.kind!r} is already registered")
+            if spec.record_type in self._by_type:
+                raise ValueError(f"record type {spec.record_type.__name__!r} is already registered")
         self._by_kind[spec.kind] = spec
         self._by_type[spec.record_type] = spec
         self._pipelines[spec.kind] = _Pipeline(spec.output, spec.steps)
@@ -952,6 +983,7 @@ class Adapter:
         set_owner: Callable[[Any, str], Any] | None = None,
         derived: Callable[[Any], dict[str, str | int]] | None = None,
         exclude: Iterable[str] = (),
+        replace_existing: bool = False,
     ) -> "Adapter":
         """Register a dataclass workflow in one declarative call and return self."""
         self.register(
@@ -966,7 +998,8 @@ class Adapter:
                 set_owner=set_owner,
                 derived=derived,
                 exclude=exclude,
-            )
+            ),
+            replace_existing=replace_existing,
         )
         return self
 
@@ -977,7 +1010,9 @@ class Adapter:
         """Re-attach domain records from application storage after reopening a persisted Ledger."""
         for rec in records:
             spec = self._by_type[type(rec)]
-            self._records[spec.key_of(rec)] = rec
+            key = _raw_str(spec.key_of(rec))
+            self._records[key] = rec
+            self._record_sig.pop(key, None)
 
     def _to_case(self, rec: Any) -> Case:
         spec = self._by_type[type(rec)]
@@ -985,44 +1020,120 @@ class Adapter:
         facts = facts_from(rec, derived=derived, exclude=spec.exclude_fields)
         return Case(spec.key_of(rec), spec.kind, spec.date_of(rec), facts, spec.owner_of(rec))
 
+    def _sig_for(self, key: str, rec: Any) -> tuple[Any, str, str, str, str]:
+        sig = self._record_sig.get(key)
+        if sig is not None and sig[0] is rec:
+            return sig
+        case = self._to_case(rec)
+        sig = (
+            rec,
+            _raw_str(case.kind),
+            _raw_str(case.on),
+            _raw_str(case.owner),
+            _canonical_facts_json(case),
+        )
+        self._record_sig[key] = sig
+        return sig
+
+    def _verified_record(self, key: str, kind: str, event_day: str, owner: str, row_facts: str) -> Any:
+        rec = self._records.get(key)
+        if rec is None:
+            raise KeyError(f"{key}: domain record not attached; call attach() after restart")
+        _r, r_kind, r_day, r_owner, r_facts = self._sig_for(key, rec)
+        if r_kind != kind or r_day != event_day or r_owner != owner or r_facts != row_facts:
+            raise Stale(f"{key}: attached record is out of sync with ledger; call attach() with the latest record")
+        return rec
+
     def load(self, records, rules: tuple[Rule, ...] | list[Rule], today: str) -> None:
         cases = []
+        staged_recs: dict[str, Any] = {}
+        staged_sigs: dict[str, tuple[Any, str, str, str, str]] = {}
         for rec in records:
             spec = self._by_type[type(rec)]
-            self._records[spec.key_of(rec)] = rec
-            cases.append(self._to_case(rec))
+            case = self._to_case(rec)
+            key = _raw_str(case.key)
+            staged_recs[key] = rec
+            staged_sigs[key] = (
+                rec,
+                _raw_str(case.kind),
+                _raw_str(case.on),
+                _raw_str(case.owner),
+                _canonical_facts_json(case),
+            )
+            cases.append(case)
         self.db.load(cases, rules, today)
+        self._records.update(staged_recs)
+        self._record_sig.update(staged_sigs)
 
     def add(self, rec: Any) -> Proposal:
-        spec = self._by_type[type(rec)]
-        p = self.db.add(self._to_case(rec))
-        self._records[spec.key_of(rec)] = rec
+        case = self._to_case(rec)
+        p = self.db.add(case)
+        key = _raw_str(case.key)
+        self._records[key] = rec
+        self._record_sig[key] = (
+            rec,
+            _raw_str(case.kind),
+            _raw_str(case.on),
+            _raw_str(case.owner),
+            _canonical_facts_json(case),
+        )
         return p
 
     def revise(self, rec: Any, version: int) -> Proposal:
-        spec = self._by_type[type(rec)]
-        p = self.db.revise(self._to_case(rec), version)
-        self._records[spec.key_of(rec)] = rec
+        case = self._to_case(rec)
+        p = self.db.revise(case, version)
+        key = _raw_str(case.key)
+        self._records[key] = rec
+        self._record_sig[key] = (
+            rec,
+            _raw_str(case.kind),
+            _raw_str(case.on),
+            _raw_str(case.owner),
+            _canonical_facts_json(case),
+        )
         return p
 
     def transfer(self, key: str, version: int, owner: str) -> Proposal:
-        p = self.db.transfer(key, version, owner)
-        if key in self._records:
-            spec = self._by_kind[p.case.kind]
-            self._records[key] = spec.set_owner(self._records[key], owner)
+        rkey = _raw_str(key)
+        rowner = _raw_str(owner)
+        if rkey not in self._records:
+            return self.db.transfer(key, version, owner)
+        rec = self._records[rkey]
+        spec = self._by_type[type(rec)]
+        if spec.set_owner is None:
+            raise ValueError(f"{spec.kind!r}: transfer requires a set_owner handler on TeamSpec")
+        # Validate and project updated record BEFORE committing to SQLite.
+        old_case = self._to_case(rec)
+        updated_rec = spec.set_owner(rec, rowner)
+        if _raw_str(spec.owner_of(updated_rec)) != rowner:
+            raise ValueError(f"{spec.kind!r}: set_owner did not update record owner to {owner!r}")
+        updated_case = self._to_case(updated_rec)
+        old_facts = _canonical_facts_json(old_case)
+        new_facts = _canonical_facts_json(updated_case)
+        if new_facts != old_facts or _raw_str(updated_case.on) != _raw_str(old_case.on):
+            p = self.db.revise(updated_case, version)
+        else:
+            p = self.db.transfer(key, version, owner)
+        self._records[rkey] = updated_rec
+        self._record_sig[rkey] = (
+            updated_rec,
+            _raw_str(updated_case.kind),
+            _raw_str(updated_case.on),
+            rowner,
+            new_facts,
+        )
         return p
 
     def finish(self, key: str, version: int) -> Proposal:
         p = self.db.finish(key, version)
-        self._pipelines[p.case.kind].forget(key)
+        self._pipelines[p.case.kind].forget(_raw_str(key))
         return p
 
     def draft(self, key: str) -> TypedRender:
-        p_key, kind, event_day, owner, _version, verdict, closed = self.db._proposal_meta(key)
-        if key not in self._records:
-            raise KeyError(f"{key}: domain record not attached; call attach() after restart")
+        p_key, kind, event_day, owner, _version, verdict, closed, row_facts = self.db._proposal_meta(key)
+        rec = self._verified_record(p_key, kind, event_day, owner, row_facts)
         return self._pipelines[kind].render_meta(
-            self._records[key],
+            rec,
             key=p_key,
             on=event_day,
             owner=owner,
@@ -1041,7 +1152,7 @@ class Adapter:
             row = meta_by_key.get(change.key)
             if row is None:
                 raise Stale("change and draft refer to different proposals")
-            p_key, kind, event_day, owner, version, verdict, closed = row
+            p_key, kind, event_day, owner, version, verdict, closed, row_facts = row
             if (
                 p_key != change.key
                 or owner != change.owner
@@ -1049,8 +1160,9 @@ class Adapter:
                 or verdict != change.before
             ):
                 raise Stale("change and draft refer to different proposals")
+            rec = self._verified_record(p_key, kind, event_day, owner, row_facts)
             rehearsed[change.key] = self._pipelines[kind].render_meta(
-                self._records[change.key],
+                rec,
                 key=p_key,
                 on=event_day,
                 owner=owner,

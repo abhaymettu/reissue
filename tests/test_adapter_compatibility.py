@@ -504,6 +504,178 @@ class ErgonomicBindingAndFrozenFastPathTests(unittest.TestCase):
             self.assertEqual(d2.value, "v2")
             self.assertEqual(d2.ran, ("out",))
 
+    def test_audit_regressions_collisions_escaping_views_dict_order_attachments_transfers_and_enums(self):
+        day = "2026-12-26"
+        base = [Rule("base", "job", "ok")]
+
+        @dataclass(frozen=True)
+        class Meta:
+            owner: str
+
+        @dataclass(frozen=True)
+        class StepField:
+            value: str = "note"
+
+        @dataclass(frozen=True)
+        class JobRow:
+            key: str = "K"
+            day: str = "2026-12-26"
+            owner: str = "alice"
+            meta: Meta = Meta("A")
+            step: StepField = StepField()
+            val: int = 1
+
+        row = JobRow()
+
+        # 1. No seen-key collision between ctx.owner ("meta","owner") and ctx.record.meta.owner,
+        #    or between ctx.record.step.value and ctx.step("value").
+        with Adapter() as a:
+            a.bind("job", JobRow, key="key", on="day", owner="owner", steps={"out": lambda c: (c.owner, c.record.meta.owner)})
+            a.load([row], base, day)
+            self.assertEqual(a.draft("K").value, ("alice", "A"))
+            a.revise(replace(row, meta=Meta("B")), 1)
+            self.assertEqual(a.draft("K").value, ("alice", "B"))
+
+        with Adapter() as a:
+            a.bind("job", JobRow, key="key", on="day", owner="owner", steps={
+                "value": lambda c: c.record.val,
+                "out": lambda c: (c.record.step.value, c.step("value")),
+            })
+            a.load([row], base, day)
+            self.assertEqual(a.draft("K").value, ("note", 1))
+            a.revise(replace(row, val=2), 1)
+            self.assertEqual(a.draft("K").value, ("note", 2))
+
+        # 2. Escaping tracked views (direct or nested) are rejected explicitly rather than cached stale.
+        for bad_steps in (
+            {"m": lambda c: c.record.meta, "out": lambda c: c.step("m").owner},
+            {"row": lambda c: c.record, "out": lambda c: c.step("row").val},
+            {"m": lambda c: (c.record.meta,), "out": lambda c: c.step("m")[0].owner},
+        ):
+            with Adapter() as a:
+                a.bind("job", JobRow, key="key", on="day", owner="owner", steps=bad_steps)
+                a.load([row], base, day)
+                with self.assertRaises(TypeError):
+                    a.draft("K")
+
+        # 3. Reordered dict step results invalidate downstream steps that iterate keys.
+        with Adapter() as a:
+            a.bind("job", JobRow, key="key", on="day", owner="owner", steps={
+                "m": lambda c: dict.fromkeys("ab" if c.record.val == 1 else "ba"),
+                "out": lambda c: "".join(c.step("m")),
+            })
+            a.load([row], base, day)
+            self.assertEqual(a.draft("K").value, "ab")
+            a.revise(replace(row, val=2), 1)
+            self.assertEqual(a.draft("K").value, "ba")
+
+        # 4. Failed reload does not corrupt local attachments; cross-worker revise raises Stale until re-attached.
+        with Adapter() as a:
+            a.bind("job", JobRow, key="key", on="day", owner="owner", steps={"out": lambda c: c.record.val})
+            a.load([row], base, day)
+            with self.assertRaises(ValueError):
+                a.load([replace(row, val=2)], base, day)
+            self.assertEqual(a.draft("K").value, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "shared.sqlite")
+            steps = {"out": lambda c: (c.outcome, c.record.val)}
+            with Adapter(db) as a, Adapter(db) as b:
+                a.bind("job", JobRow, key="key", on="day", owner="owner", steps=steps).load([row], base, day)
+                b.bind("job", JobRow, key="key", on="day", owner="owner", steps=steps).attach([row])
+                revised = replace(row, val=2)
+                b.revise(revised, 1)
+                rules = [*base, Rule("large", "job", "large", {"val": Range(low=2)}, priority=5)]
+                with self.assertRaises(Stale):
+                    a.preview(rules)
+                with self.assertRaises(Stale):
+                    a.draft("K")
+                a.attach([revised])
+                plan, rehearsed = a.preview(rules)
+                self.assertEqual(rehearsed["K"].value, ("large", 2))
+                a.approve(rules, plan.token, by="ops")
+                self.assertEqual(a.draft("K").value, ("large", 2))
+
+        # 5. Transfer atomicity, derived-from-owner facts, setter failures, misspelled owner, and duplicate bindings.
+        with Adapter() as a:
+            with self.assertRaises(ValueError):
+                a.bind("job", JobRow, key="key", on="day", owner="owenr", steps={"out": lambda c: c.owner})
+
+        with Adapter() as a:
+            a.bind("job", JobRow, key="key", on="day", owner=lambda r: r.owner, steps={"out": lambda c: c.owner})
+            a.load([row], base, day)
+            with self.assertRaises(ValueError):
+                a.transfer("K", 1, "bob")
+            self.assertEqual(a.get("K").case.owner, "alice")
+
+        with Adapter() as a:
+            def fail_set(r, _owner):
+                raise ValueError("no transfer")
+
+            a.bind("job", JobRow, key="key", on="day", owner="owner", set_owner=fail_set, steps={"out": lambda c: c.record.owner})
+            a.load([row], base, day)
+            with self.assertRaises(ValueError):
+                a.transfer("K", 1, "bob")
+            self.assertEqual(a.get("K").case.owner, "alice")
+            self.assertEqual(a.get("K").version, 1)
+
+        with Adapter() as a:
+            a.bind(
+                "job", JobRow, key="key", on="day", owner="owner",
+                derived=lambda r: {"team": r.owner},
+                steps={"out": lambda c: (c.record.owner, c.outcome)},
+            )
+            a.load([row], [*base, Rule("alice", "job", "alice-only", {"team": "alice"}, priority=2)], day)
+            self.assertEqual(a.draft("K").value, ("alice", "alice-only"))
+            a.transfer("K", 1, "bob")
+            self.assertEqual(a.get("K").verdict.outcome, "ok")
+            self.assertEqual(a.draft("K").value, ("bob", "ok"))
+
+        with Adapter() as a:
+            a.bind("job", JobRow, key="key", on="day", owner="owner", steps={"out": lambda c: c.record.val})
+            with self.assertRaises(ValueError):
+                a.bind("job", JobRow, key="key", on="day", owner="owner", steps={"out": lambda c: "dup"})
+
+        # 6. (str, Enum) numeric shape consistency, StrEnum outcome canonicalization, and dotted-path conflict rejection.
+        class StrOnlyEnum(str, enum.Enum):
+            VALUE = "val"
+
+        self.assertEqual(facts_from({"sub": {StrOnlyEnum.VALUE: 2}}), {"sub.val": 2})
+        with self.assertRaises(ValueError):
+            facts_from({"a": {"b": 1}, "a.b": 2})
+
+        with Ledger() as db:
+            c1 = Case("K", "job", day, {"StrOnlyEnum.VALUE": 2})
+            db.load([c1], base, day)
+            r_num = [*base, Rule("high", "job", "high", {StrOnlyEnum.VALUE: Range(low=2)}, priority=1)]
+            p = db.preview(r_num)
+            self.assertEqual(p.candidates, 1)
+            db.approve(r_num, p.token, by="ops")
+            self.assertEqual(db.get("K").verdict, decide(c1, db.rules(), day))
+            self.assertEqual(db.get("K").verdict.outcome, "review")
+
+        with Ledger() as db:
+            c2 = Case("K", "job", day, {StrOnlyEnum.VALUE: 2})
+            db.load([c2], base, day)
+            r_num = [*base, Rule("high", "job", "high", {"StrOnlyEnum.VALUE": Range(low=2)}, priority=1)]
+            p = db.preview(r_num)
+            self.assertEqual(p.candidates, 1)
+            db.approve(r_num, p.token, by="ops")
+            self.assertEqual(db.get("K").verdict, decide(c2, db.rules(), day))
+            self.assertEqual(db.get("K").verdict.outcome, "review")
+
+        class Status(enum.StrEnum):
+            OK = "ok"
+
+        with Adapter() as a:
+            a.bind("job", JobRow, key="key", on="day", owner="owner", steps={"out": lambda c: type(c.outcome).__name__})
+            a.load([row], base, day)
+            rules = [Rule("other", "job", Status.OK)]
+            plan, rehearsed = a.preview(rules)
+            a.approve(rules, plan.token, by="ops")
+            self.assertEqual(rehearsed["K"].value, "str")
+            self.assertEqual(a.draft("K").value, "str")
+
 
 if __name__ == "__main__":
     unittest.main()
