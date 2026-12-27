@@ -432,5 +432,78 @@ class CachedDraftVsFreshRenderTests(unittest.TestCase):
         )
 
 
+class ErgonomicBindingAndFrozenFastPathTests(unittest.TestCase):
+    def test_bind_for_dataclass_auto_excludes_meta_fields_and_transfers_owner(self):
+        day = "2027-03-01"
+        rules = (
+            Rule("base", "rec", "standard"),
+            Rule("high", "rec", "escalate", {"amount": Range(low=500)}, priority=10),
+        )
+        r1 = Record("R1", day, "alice", country="DE", amount=250)
+        with Adapter() as app:
+            bound = app.bind(
+                "rec",
+                Record,
+                key="key",
+                on="on",
+                owner="owner",
+                steps={
+                    "part": lambda ctx: ctx.record.amount * 2,
+                    "summary": lambda ctx: f"{ctx.outcome}:{ctx.owner}:{ctx.step('part')}",
+                },
+            )
+            self.assertIs(bound, app)
+            app.load([r1], rules, day)
+            # key/on/owner fields must be auto-excluded from Case facts
+            stored_facts = app.get("R1").case.facts
+            for meta_key in ("key", "on", "owner"):
+                self.assertNotIn(meta_key, stored_facts)
+            self.assertEqual(stored_facts["amount"], 250)
+            self.assertEqual(app.draft("R1").value, "standard:alice:500")
+
+            # transfer() updates owner via auto-generated dataclasses.replace
+            p2 = app.transfer("R1", 1, "bob")
+            self.assertEqual(p2.case.owner, "bob")
+            d2 = app.draft("R1")
+            self.assertEqual(d2.value, "standard:bob:500")
+            self.assertEqual(d2.reused, ("part",))
+            self.assertEqual(d2.ran, ("summary",))
+
+            # Policy cutover reuses upstream `part` while updating `summary`
+            new_rules = (*rules, Rule("de", "rec", "customs", {"country": "DE"}, priority=5))
+            plan, rehearsed = app.preview(new_rules)
+            self.assertEqual(len(plan.changes), 1)
+            self.assertEqual(rehearsed["R1"].value, "customs:bob:500")
+            self.assertEqual(rehearsed["R1"].reused, ("part",))
+            app.approve(new_rules, plan.token, by="ops")
+            d3 = app.draft("R1")
+            self.assertEqual(d3.value, "customs:bob:500")
+            self.assertEqual(d3.reused, ("part",))
+
+    def test_frozen_fast_path_respects_dynamic_property_and_non_frozen_records(self):
+        @dataclass(frozen=True)
+        class DynPropRecord:
+            key: str
+            on: str
+            owner: str
+            bag: dict
+
+            @property
+            def dyn_tag(self) -> str:
+                return self.bag.get("tag", "none")
+
+        bag = {"tag": "v1"}
+        rec = DynPropRecord("D1", "2027-03-01", "alice", bag)
+        with Adapter() as app:
+            app.bind("dyn", DynPropRecord, key="key", on="on", owner="owner", steps={"out": lambda ctx: ctx.record.dyn_tag})
+            app.load([rec], [Rule("base", "dyn", "ok")], "2027-03-01")
+            self.assertEqual(app.draft("D1").value, "v1")
+            # Even if underlying bag mutates between drafts, non-field @property is not skipped!
+            bag["tag"] = "v2"
+            d2 = app.draft("D1")
+            self.assertEqual(d2.value, "v2")
+            self.assertEqual(d2.ran, ("out",))
+
+
 if __name__ == "__main__":
     unittest.main()

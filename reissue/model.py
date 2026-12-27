@@ -15,7 +15,10 @@ def day(value: str) -> str:
 
 
 def label(value: str) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip() or "\0" in value:
+    if not isinstance(value, str):
+        raise ValueError(f"expected a nonempty trimmed string, got {value!r}")
+    stripped = value.strip()
+    if not stripped or value != stripped or "\0" in value:
         raise ValueError(f"expected a nonempty trimmed string, got {value!r}")
     return value
 

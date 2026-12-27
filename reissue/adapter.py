@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass
-from typing import Any, Callable
+from dataclasses import dataclass, fields, is_dataclass, replace
+from typing import Any, Callable, Iterable
 
 from .ledger import Ledger, Preview, Proposal, Stale
 from .model import INT64_MAX, INT64_MIN, Case, Rule, Verdict
 
 _MISSING = object()
 _PRIMITIVE_EQ_TYPES = frozenset({str, int, bool, float, type(None)})
+_IMMUTABLE_SCALARS = frozenset({str, int, bool, float, bytes, type(None)})
 _UNWRAPPED_TYPES = frozenset({str, int, bool, tuple, float, type(None)})
 
 # Type-dispatch caches avoid repeated dataclasses.fields() / ABC Mapping checks.
@@ -18,6 +19,7 @@ _UNWRAPPED_TYPES = frozenset({str, int, bool, tuple, float, type(None)})
 _KIND_CACHE: dict[type, int] = {t: 0 for t in _UNWRAPPED_TYPES}
 _KIND_CACHE[dict] = 2
 _DC_FIELDS: dict[type, tuple[str, ...]] = {}
+_FROZEN_CACHE: dict[type, bool] = {}
 
 
 def _type_kind(cls: type) -> int:
@@ -27,14 +29,44 @@ def _type_kind(cls: type) -> int:
     if is_dataclass(cls):
         kind = 1
         _DC_FIELDS[cls] = tuple(f.name for f in fields(cls))
+        params = getattr(cls, "__dataclass_params__", None)
+        _FROZEN_CACHE[cls] = bool(params is not None and params.frozen)
     elif issubclass(cls, Mapping):
         kind = 2
+        _FROZEN_CACHE[cls] = False
     elif issubclass(cls, str):
         kind = 3
+        _FROZEN_CACHE[cls] = True
     else:
         kind = 0
+        _FROZEN_CACHE[cls] = cls in _IMMUTABLE_SCALARS
     _KIND_CACHE[cls] = kind
     return kind
+
+
+def _is_frozen_dc(cls: type) -> bool:
+    frozen = _FROZEN_CACHE.get(cls)
+    if frozen is not None:
+        return frozen and _KIND_CACHE.get(cls) == 1
+    return _type_kind(cls) == 1 and _FROZEN_CACHE[cls]
+
+
+def _is_deeply_immutable(val: Any) -> bool:
+    if val is _MISSING:
+        return True
+    t = type(val)
+    if t in _IMMUTABLE_SCALARS:
+        return True
+    if t is tuple or t is frozenset:
+        return all(_is_deeply_immutable(x) for x in val)
+    kind = _KIND_CACHE.get(t)
+    if kind is None:
+        kind = _type_kind(t)
+    if kind == 3:
+        return True
+    if kind == 1 and _FROZEN_CACHE.get(t):
+        return all(_is_deeply_immutable(getattr(val, f)) for f in _DC_FIELDS[t])
+    return False
 
 
 def _valid_text(value: str) -> bool:
@@ -111,8 +143,10 @@ def facts_from(
             return
         t = type(value)
         if t is str:
-            if prefix and _valid_text(value):
-                facts[prefix] = value
+            if prefix:
+                stripped = value.strip()
+                if stripped and stripped == value and "\0" not in value:
+                    facts[prefix] = value
             return
         if t is int:
             if not INT64_MIN <= value <= INT64_MAX:
@@ -133,14 +167,22 @@ def facts_from(
             if prefix and _valid_text(value):
                 facts[prefix] = value
         elif kind == 1:
-            for name in _DC_FIELDS[t]:
-                walk(getattr(value, name), f"{prefix}.{name}" if prefix else name)
+            if prefix:
+                for name in _DC_FIELDS[t]:
+                    walk(getattr(value, name), f"{prefix}.{name}")
+            else:
+                for name in _DC_FIELDS[t]:
+                    if name not in exclude:
+                        walk(getattr(value, name), name)
         elif kind == 2:
             for k, v in value.items():
                 tk = type(k)
-                if tk is str or isinstance(k, str):
-                    if _valid_text(k):
+                if tk is str:
+                    stripped = k.strip()
+                    if stripped and stripped == k and "\0" not in k:
                         walk(v, f"{prefix}.{k}" if prefix else k)
+                elif isinstance(k, str) and _valid_text(k):
+                    walk(v, f"{prefix}.{k}" if prefix else k)
 
     walk(obj, "")
     if derived:
@@ -177,37 +219,37 @@ def _resolve_hops(root: Any, hops: tuple[tuple[int, Any], ...]) -> Any:
 
 
 class _TrackedMapping:
-    __slots__ = ("_data", "_hops", "_rec", "_seen")
+    __slots__ = ("_data", "_hops", "_mrec", "_seen")
 
     def __init__(
         self,
         data: Mapping[str, Any],
         hops: tuple[tuple[int, Any], ...],
-        rec: Callable[[tuple], None],
-        seen: set[tuple],
+        mrec: Callable[[tuple], None],
+        seen: set[Any],
     ):
         self._data = data
         self._hops = hops
-        self._rec = rec
+        self._mrec = mrec
         self._seen = seen
 
     def _record_key(self, key: Any, raw: Any) -> None:
         sig = ("key", self._hops, type(key), key)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("key", self._hops, key, raw))
+            self._mrec(("key", self._hops, key, raw))
 
     def _record_key_type(self, key: Any, value_type: type) -> None:
         sig = ("key_type", self._hops, type(key), key)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("key_type", self._hops, key, value_type))
+            self._mrec(("key_type", self._hops, key, value_type))
 
     def _record_all(self) -> None:
         sig = ("map_items", self._hops)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("map_items", self._hops, tuple(self._data.items())))
+            self._mrec(("map_items", self._hops, tuple(self._data.items())))
 
     def _wrap_value(self, key: Any, raw: Any) -> Any:
         t = type(raw)
@@ -219,10 +261,10 @@ class _TrackedMapping:
             kind = _type_kind(t)
         if kind == 1:
             self._record_key_type(key, t)
-            return _TrackedView(raw, (*self._hops, (1, key)), self._rec, self._seen)
+            return _TrackedView(raw, (*self._hops, (1, key)), self._mrec, self._mrec, self._seen, None, 2)
         if kind == 2:
             self._record_key_type(key, t)
-            return _TrackedMapping(raw, (*self._hops, (1, key)), self._rec, self._seen)
+            return _TrackedMapping(raw, (*self._hops, (1, key)), self._mrec, self._seen)
         self._record_key(key, raw)
         return raw
 
@@ -240,19 +282,12 @@ class _TrackedMapping:
             raise KeyError(key)
         return self._wrap_value(key, raw)
 
-    def __eq__(self, other: object) -> bool:
-        self._record_all()
-        if isinstance(other, _TrackedMapping):
-            other._record_all()
-            return self._data == other._data
-        return self._data == other
-
     def __contains__(self, key: object) -> bool:
         present = key in self._data
         sig = ("has", self._hops, type(key), key)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("has", self._hops, key, present))
+            self._mrec(("has", self._hops, key, present))
         return present
 
     def __bool__(self) -> bool:
@@ -260,7 +295,7 @@ class _TrackedMapping:
         sig = ("map_bool", self._hops)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("map_bool", self._hops, nonempty))
+            self._mrec(("map_bool", self._hops, nonempty))
         return nonempty
 
     def __len__(self) -> int:
@@ -268,8 +303,15 @@ class _TrackedMapping:
         sig = ("map_len", self._hops)
         if sig not in self._seen:
             self._seen.add(sig)
-            self._rec(("map_len", self._hops, n))
+            self._mrec(("map_len", self._hops, n))
         return n
+
+    def __eq__(self, other: object) -> bool:
+        self._record_all()
+        if isinstance(other, _TrackedMapping):
+            other._record_all()
+            return self._data == other._data
+        return self._data == other
 
     def __iter__(self):
         self._record_all()
@@ -289,19 +331,25 @@ class _TrackedMapping:
 
 
 class _TrackedView:
-    __slots__ = ("_t_obj", "_t_hops", "_t_rec", "_t_seen", "_t_children")
+    __slots__ = ("_t_obj", "_t_hops", "_t_rec", "_t_mrec", "_t_seen", "_t_parent", "_t_depth", "_t_children")
 
     def __init__(
         self,
         obj: Any,
         hops: tuple[tuple[int, Any], ...],
         rec: Callable[[tuple], None],
-        seen: set[tuple],
+        mrec: Callable[[tuple], None],
+        seen: set[Any],
+        parent: str | None = None,
+        depth: int = 0,
     ):
         object.__setattr__(self, "_t_obj", obj)
         object.__setattr__(self, "_t_hops", hops)
         object.__setattr__(self, "_t_rec", rec)
+        object.__setattr__(self, "_t_mrec", mrec)
         object.__setattr__(self, "_t_seen", seen)
+        object.__setattr__(self, "_t_parent", parent)
+        object.__setattr__(self, "_t_depth", depth)
         object.__setattr__(self, "_t_children", None)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -309,49 +357,28 @@ class _TrackedView:
 
     def __bool__(self) -> bool:
         truth = bool(self._t_obj)
-        sig = ("obj_bool", self._t_hops)
-        if sig not in self._t_seen:
-            self._t_seen.add(sig)
-            self._t_rec(("obj_bool", self._t_hops, truth))
+        hops = self._t_hops
+        sig = ("obj_bool", hops)
+        seen = self._t_seen
+        if sig not in seen:
+            seen.add(sig)
+            self._t_mrec(("obj_bool", hops, truth))
         return truth
 
     def __eq__(self, other: object) -> bool:
-        sig = ("eq", self._t_hops)
-        if sig not in self._t_seen:
-            self._t_seen.add(sig)
-            self._t_rec(("attr", self._t_hops, self._t_obj))
+        hops = self._t_hops
+        sig = ("eq", hops)
+        seen = self._t_seen
+        if sig not in seen:
+            seen.add(sig)
+            self._t_mrec(("attr", hops, self._t_obj))
         if isinstance(other, _TrackedView):
             osig = ("eq", other._t_hops)
             if osig not in other._t_seen:
                 other._t_seen.add(osig)
-                other._t_rec(("attr", other._t_hops, other._t_obj))
+                other._t_mrec(("attr", other._t_hops, other._t_obj))
             return self._t_obj == other._t_obj
         return self._t_obj == other
-
-    def _emit_type(self, hops: tuple[tuple[int, Any], ...], name: str, val_type: type) -> None:
-        sig = ("t", hops)
-        seen = self._t_seen
-        if sig in seen:
-            return
-        seen.add(sig)
-        if len(hops) == 1:
-            self._t_rec(("t1", name, val_type))
-        else:
-            self._t_rec(("type", hops, val_type))
-
-    def _emit_attr(self, hops: tuple[tuple[int, Any], ...], name: str, val: Any) -> None:
-        sig = ("a", hops)
-        seen = self._t_seen
-        if sig in seen:
-            return
-        seen.add(sig)
-        n = len(hops)
-        if n == 1:
-            self._t_rec(("a1", name, val))
-        elif n == 2 and hops[0][0] == 0:
-            self._t_rec(("a2", hops[0][1], name, val))
-        else:
-            self._t_rec(("attr", hops, val))
 
     def __getattr__(self, name: str) -> Any:
         children = self._t_children
@@ -360,35 +387,105 @@ class _TrackedView:
             if cached is not None:
                 return cached
         val = getattr(self._t_obj, name, _MISSING)
-        hops = (*self._t_hops, (0, name))
+        depth = self._t_depth
+        seen = self._t_seen
         if val is _MISSING:
             if not (name.startswith("__") and name.endswith("__")):
-                self._emit_attr(hops, name, _MISSING)
+                if depth == 0:
+                    if name not in seen:
+                        seen.add(name)
+                        self._t_rec(("a1", name, _MISSING))
+                elif depth == 1:
+                    parent = self._t_parent
+                    sig = (parent, name)
+                    if sig not in seen:
+                        seen.add(sig)
+                        self._t_rec(("a2", parent, name, _MISSING))
+                else:
+                    hops = (*self._t_hops, (0, name))
+                    sig = ("a", hops)
+                    if sig not in seen:
+                        seen.add(sig)
+                        self._t_rec(("attr", hops, _MISSING))
             raise AttributeError(name)
         t = type(val)
         if t in _UNWRAPPED_TYPES:
-            self._emit_attr(hops, name, val)
+            if depth == 0:
+                if name not in seen:
+                    seen.add(name)
+                    self._t_rec(("a1", name, val))
+            elif depth == 1:
+                parent = self._t_parent
+                sig = (parent, name)
+                if sig not in seen:
+                    seen.add(sig)
+                    self._t_rec(("a2", parent, name, val))
+            else:
+                hops = (*self._t_hops, (0, name))
+                sig = ("a", hops)
+                if sig not in seen:
+                    seen.add(sig)
+                    self._t_rec(("attr", hops, val))
             return val
         kind = _KIND_CACHE.get(t)
         if kind is None:
             kind = _type_kind(t)
         if kind == 1:
-            self._emit_type(hops, name, t)
-            wrapped = _TrackedView(val, hops, self._t_rec, self._t_seen)
+            if depth == 0:
+                hops = ((0, name),)
+                tsig = ("t1", name)
+                if tsig not in seen:
+                    seen.add(tsig)
+                    self._t_rec(("t1", name, t))
+                wrapped = _TrackedView(val, hops, self._t_rec, self._t_mrec, seen, name, 1)
+            else:
+                hops = (*self._t_hops, (0, name))
+                tsig = ("t", hops)
+                if tsig not in seen:
+                    seen.add(tsig)
+                    self._t_rec(("type", hops, t))
+                wrapped = _TrackedView(val, hops, self._t_rec, self._t_mrec, seen, None, 2)
             if children is None:
                 children = {}
                 object.__setattr__(self, "_t_children", children)
             children[name] = wrapped
             return wrapped
         if kind == 2:
-            self._emit_type(hops, name, t)
-            wrapped = _TrackedMapping(val, hops, self._t_rec, self._t_seen)
+            if depth == 0:
+                hops = ((0, name),)
+                tsig = ("t1", name)
+                if tsig not in seen:
+                    seen.add(tsig)
+                    self._t_rec(("t1", name, t))
+            else:
+                hops = (*self._t_hops, (0, name))
+                tsig = ("t", hops)
+                if tsig not in seen:
+                    seen.add(tsig)
+                    self._t_rec(("type", hops, t))
+            wrapped = _TrackedMapping(val, hops, self._t_mrec, seen)
             if children is None:
                 children = {}
                 object.__setattr__(self, "_t_children", children)
             children[name] = wrapped
             return wrapped
-        self._emit_attr(hops, name, val)
+        # Other leaf object (e.g. StrEnum, custom str subclass, list, frozenset, custom object)
+        if depth == 0:
+            if name not in seen:
+                seen.add(name)
+                self._t_rec(("a1", name, val))
+        elif depth == 1:
+            parent = self._t_parent
+            sig = (parent, name)
+            if sig not in seen:
+                seen.add(sig)
+                self._t_rec(("a2", parent, name, val))
+        else:
+            hops = (*self._t_hops, (0, name))
+            sig = ("a", hops)
+            if sig not in seen:
+                seen.add(sig)
+                self._t_rec(("attr", hops, val))
         return val
 
 
@@ -396,7 +493,12 @@ class _TrackedView:
 class _StepTrace:
     fn: Callable[..., Any]
     result: Any
-    reads: tuple[tuple, ...]
+    record: Any
+    all_frozen: bool
+    record_reads: tuple[tuple, ...]
+    always_reads: tuple[tuple, ...]
+    meta_reads: tuple[tuple[str, Any], ...]
+    step_reads: tuple[tuple[str, Any], ...]
 
 
 class StepContext:
@@ -461,6 +563,112 @@ def _resolve_mapping(record: Any, hops: tuple[tuple[int, Any], ...]) -> Any:
     return m if k == 2 else _MISSING
 
 
+def _valid_entry(record: Any, entry: tuple) -> bool:
+    kind = entry[0]
+    if kind == "a1":
+        cur = getattr(record, entry[1], _MISSING)
+        old = entry[2]
+        if cur is old:
+            return True
+        tc = type(cur)
+        return tc is type(old) and (cur == old if tc in _PRIMITIVE_EQ_TYPES else _strict_eq(cur, old))
+    if kind == "a2":
+        c1 = getattr(record, entry[1], _MISSING)
+        if c1 is _MISSING or c1 is None:
+            return False
+        cur = getattr(c1, entry[2], _MISSING)
+        old = entry[3]
+        if cur is old:
+            return True
+        tc = type(cur)
+        return tc is type(old) and (cur == old if tc in _PRIMITIVE_EQ_TYPES else _strict_eq(cur, old))
+    if kind == "t1":
+        cur = getattr(record, entry[1], _MISSING)
+        return cur is not _MISSING and type(cur) is entry[2]
+    if kind == "type":
+        cur = _resolve_hops(record, entry[1])
+        return cur is not _MISSING and type(cur) is entry[2]
+    if kind == "attr":
+        hops, old = entry[1], entry[2]
+        if not hops:
+            return _strict_eq(record, old)
+        parent = _resolve_hops(record, hops[:-1])
+        if parent is _MISSING or parent is None:
+            return False
+        hop_kind, key = hops[-1]
+        if hop_kind == 0:
+            cur = getattr(parent, key, _MISSING)
+        else:
+            t = type(parent)
+            if t is dict:
+                cur = parent.get(key, _MISSING)
+            else:
+                k = _KIND_CACHE.get(t)
+                if k is None:
+                    k = _type_kind(t)
+                if k != 2:
+                    return False
+                cur = parent.get(key, _MISSING)
+        return _strict_eq(cur, old)
+    if kind == "obj_bool":
+        cur = _resolve_hops(record, entry[1])
+        return cur is not _MISSING and bool(cur) is entry[2]
+    if kind == "key":
+        m = _resolve_mapping(record, entry[1])
+        return m is not _MISSING and _strict_eq(m.get(entry[2], _MISSING), entry[3])
+    if kind == "key_type":
+        m = _resolve_mapping(record, entry[1])
+        if m is _MISSING:
+            return False
+        cur = m.get(entry[2], _MISSING)
+        return cur is not _MISSING and type(cur) is entry[3]
+    if kind == "has":
+        m = _resolve_mapping(record, entry[1])
+        return m is not _MISSING and ((entry[2] in m) is entry[3])
+    if kind == "map_bool":
+        m = _resolve_mapping(record, entry[1])
+        return m is not _MISSING and (bool(m) is entry[2])
+    if kind == "map_len":
+        m = _resolve_mapping(record, entry[1])
+        return m is not _MISSING and len(m) == entry[2]
+    if kind == "map_items":
+        m = _resolve_mapping(record, entry[1])
+        return m is not _MISSING and _strict_eq(tuple(m.items()), entry[2])
+    raise ValueError(f"unknown read kind {kind!r}")
+
+
+def _trace_all_frozen(record: Any, record_reads: list[tuple]) -> bool:
+    rt = type(record)
+    if not _is_frozen_dc(rt):
+        return False
+    root_fields = _DC_FIELDS[rt]
+    for entry in record_reads:
+        kind = entry[0]
+        if kind == "a1":
+            if entry[1] not in root_fields or not _is_deeply_immutable(entry[2]):
+                return False
+        elif kind == "a2":
+            if entry[1] not in root_fields or not _is_deeply_immutable(entry[3]):
+                return False
+            parent_obj = getattr(record, entry[1], _MISSING)
+            pt = type(parent_obj)
+            if not _is_frozen_dc(pt) or entry[2] not in _DC_FIELDS[pt]:
+                return False
+        elif kind == "t1":
+            t = entry[2]
+            if entry[1] not in root_fields or not (_is_frozen_dc(t) or _type_kind(t) == 2):
+                return False
+        elif kind == "type":
+            t = entry[2]
+            if not (_is_frozen_dc(t) or _type_kind(t) == 2):
+                return False
+        elif kind == "attr":
+            return False
+        else:
+            return False
+    return True
+
+
 class _Pipeline:
     def __init__(self, output: str, steps: dict[str, Callable[[StepContext], Any]]):
         if output not in steps or not all(callable(fn) for fn in steps.values()):
@@ -478,92 +686,38 @@ class _Pipeline:
     def forget(self, key: str) -> None:
         self._cache.pop(key, None)
 
-    def render(self, record: Any, proposal: Proposal, verdict: Verdict, *, remember: bool) -> TypedRender:
-        if proposal.closed:
+    def render_meta(
+        self,
+        record: Any,
+        *,
+        key: str,
+        on: str,
+        owner: str,
+        closed: bool,
+        verdict: Verdict,
+        remember: bool,
+    ) -> TypedRender:
+        if closed:
             raise Stale("cannot draft a completed action")
         if verdict.outcome == "review":
             if remember:
-                self.forget(proposal.case.key)
+                self.forget(key)
             return TypedRender(None, (), (), {})
 
         meta = {
-            "key": proposal.case.key,
-            "on": proposal.case.on,
-            "owner": proposal.case.owner,
+            "key": key,
+            "on": on,
+            "owner": owner,
             "outcome": verdict.outcome,
             "rules": verdict.rules,
             "reason": verdict.reason,
         }
-        previous = self._cache.get(proposal.case.key)
+        previous = self._cache.get(key)
         current: dict[str, _StepTrace] = {}
         active: set[str] = set()
         ran: list[str] = []
         reused: list[str] = []
-
-        def valid(entry: tuple) -> bool:
-            kind = entry[0]
-            if kind == "attr":
-                hops, old = entry[1], entry[2]
-                if not hops:
-                    return _strict_eq(record, old)
-                parent = _resolve_hops(record, hops[:-1])
-                if parent is _MISSING or parent is None:
-                    return False
-                hop_kind, key = hops[-1]
-                if hop_kind == 0:
-                    cur = getattr(parent, key, _MISSING)
-                else:
-                    t = type(parent)
-                    if t is dict:
-                        cur = parent.get(key, _MISSING)
-                    else:
-                        k = _KIND_CACHE.get(t)
-                        if k is None:
-                            k = _type_kind(t)
-                        if k != 2:
-                            return False
-                        cur = parent.get(key, _MISSING)
-                return _strict_eq(cur, old)
-            if kind == "type":
-                cur = _resolve_hops(record, entry[1])
-                return cur is not _MISSING and type(cur) is entry[2]
-            if kind == "obj_bool":
-                cur = _resolve_hops(record, entry[1])
-                if cur is _MISSING:
-                    return False
-                return bool(cur) is entry[2]
-            if kind == "key":
-                m = _resolve_mapping(record, entry[1])
-                if m is _MISSING:
-                    return False
-                return _strict_eq(m.get(entry[2], _MISSING), entry[3])
-            if kind == "key_type":
-                m = _resolve_mapping(record, entry[1])
-                if m is _MISSING:
-                    return False
-                cur = m.get(entry[2], _MISSING)
-                return cur is not _MISSING and type(cur) is entry[3]
-            if kind == "has":
-                m = _resolve_mapping(record, entry[1])
-                if m is _MISSING:
-                    return False
-                return (entry[2] in m) is entry[3]
-            if kind == "map_bool":
-                m = _resolve_mapping(record, entry[1])
-                if m is _MISSING:
-                    return False
-                return bool(m) is entry[2]
-            if kind == "map_len":
-                m = _resolve_mapping(record, entry[1])
-                if m is _MISSING:
-                    return False
-                return len(m) == entry[2]
-            if kind == "map_items":
-                m = _resolve_mapping(record, entry[1])
-                if m is _MISSING:
-                    return False
-                return _strict_eq(tuple(m.items()), entry[2])
-            raise ValueError(f"unknown read kind {kind!r}")
+        steps = self._steps
 
         def visit(name: str) -> Any:
             hit = current.get(name)
@@ -571,7 +725,7 @@ class _Pipeline:
                 return hit.result
             if name in active:
                 raise ValueError(f"cyclic pipeline at {name}")
-            fn = self._steps.get(name)
+            fn = steps.get(name)
             if fn is None:
                 raise ValueError(f"unknown step {name}")
             active.add(name)
@@ -579,65 +733,46 @@ class _Pipeline:
                 trace = previous.get(name) if previous is not None else None
                 reusable = trace is not None and trace.fn is fn
                 if reusable:
-                    for entry in trace.reads:
-                        kind = entry[0]
-                        if kind == "a1":
-                            cur = getattr(record, entry[1], _MISSING)
-                            old = entry[2]
-                            if cur is not old:
-                                tc = type(cur)
-                                if tc is not type(old) or (
-                                    not (cur == old) if tc in _PRIMITIVE_EQ_TYPES else not _strict_eq(cur, old)
-                                ):
-                                    reusable = False
-                                    break
-                        elif kind == "a2":
-                            c1 = getattr(record, entry[1], _MISSING)
-                            if c1 is _MISSING or c1 is None:
-                                reusable = False
-                                break
-                            cur = getattr(c1, entry[2], _MISSING)
-                            old = entry[3]
-                            if cur is not old:
-                                tc = type(cur)
-                                if tc is not type(old) or (
-                                    not (cur == old) if tc in _PRIMITIVE_EQ_TYPES else not _strict_eq(cur, old)
-                                ):
-                                    reusable = False
-                                    break
-                        elif kind == "t1":
-                            cur = getattr(record, entry[1], _MISSING)
-                            if cur is _MISSING or type(cur) is not entry[2]:
-                                reusable = False
-                                break
-                        elif kind == "meta":
-                            cur = meta[entry[1]]
-                            old = entry[2]
-                            if cur is not old and not _strict_eq(cur, old):
-                                reusable = False
-                                break
-                        elif kind == "step":
-                            cur = visit(entry[1])
-                            old = entry[2]
-                            if cur is not old and not _strict_eq(cur, old):
-                                reusable = False
-                                break
-                        elif not valid(entry):
+                    # 1. Fast check meta reads first (cheapest fail on policy cutover).
+                    for mfield, old in trace.meta_reads:
+                        cur = meta[mfield]
+                        if cur is not old and not _strict_eq(cur, old):
+                            reusable = False
+                            break
+                if reusable and not (trace.record is record and trace.all_frozen):
+                    # 2. Record changed (or non-frozen): verify all attribute/type reads.
+                    for entry in trace.record_reads:
+                        if not _valid_entry(record, entry):
+                            reusable = False
+                            break
+                if reusable and trace.always_reads:
+                    # 3. Always verify mapping/equality/bool reads (even if record ref matches).
+                    for entry in trace.always_reads:
+                        if not _valid_entry(record, entry):
+                            reusable = False
+                            break
+                if reusable and trace.step_reads:
+                    # 4. Verify upstream step dependencies.
+                    for dep_name, old in trace.step_reads:
+                        cur = visit(dep_name)
+                        if cur is not old and not _strict_eq(cur, old):
                             reusable = False
                             break
                 if reusable:
                     reused.append(name)
                 else:
-                    reads: list[tuple] = []
-                    seen: set[tuple] = set()
-                    append = reads.append
+                    rec_reads: list[tuple] = []
+                    always_reads: list[tuple] = []
+                    meta_reads: list[tuple[str, Any]] = []
+                    step_reads: list[tuple[str, Any]] = []
+                    seen: set[Any] = set()
 
                     def read_meta(field_name: str) -> Any:
                         val = meta[field_name]
                         sig = ("meta", field_name)
                         if sig not in seen:
                             seen.add(sig)
-                            append(("meta", field_name, val))
+                            meta_reads.append((field_name, val))
                         return val
 
                     def read_step(dep_name: str) -> Any:
@@ -645,11 +780,25 @@ class _Pipeline:
                         sig = ("step", dep_name)
                         if sig not in seen:
                             seen.add(sig)
-                            append(("step", dep_name, val))
+                            step_reads.append((dep_name, val))
                         return val
 
-                    ctx = StepContext(_TrackedView(record, (), append, seen), read_meta, read_step)
-                    trace = _StepTrace(fn=fn, result=fn(ctx), reads=tuple(reads))
+                    ctx = StepContext(
+                        _TrackedView(record, (), rec_reads.append, always_reads.append, seen, None, 0),
+                        read_meta,
+                        read_step,
+                    )
+                    res = fn(ctx)
+                    trace = _StepTrace(
+                        fn=fn,
+                        result=res,
+                        record=record,
+                        all_frozen=_trace_all_frozen(record, rec_reads),
+                        record_reads=tuple(rec_reads),
+                        always_reads=tuple(always_reads),
+                        meta_reads=tuple(meta_reads),
+                        step_reads=tuple(step_reads),
+                    )
                     ran.append(name)
                 current[name] = trace
                 return trace.result
@@ -658,8 +807,19 @@ class _Pipeline:
 
         output_val = visit(self._output)
         if remember:
-            self._cache[proposal.case.key] = current
+            self._cache[key] = current
         return TypedRender(output_val, tuple(ran), tuple(reused), {k: t.result for k, t in current.items()})
+
+    def render(self, record: Any, proposal: Proposal, verdict: Verdict, *, remember: bool) -> TypedRender:
+        return self.render_meta(
+            record,
+            key=proposal.case.key,
+            on=proposal.case.on,
+            owner=proposal.case.owner,
+            closed=proposal.closed,
+            verdict=verdict,
+            remember=remember,
+        )
 
 
 @dataclass(frozen=True)
@@ -676,6 +836,83 @@ class TeamSpec:
     steps: dict[str, Callable[[StepContext], Any]]
     derived_facts: Callable[[Any], dict[str, str | int]] | None = None
     exclude_fields: frozenset[str] = frozenset()
+
+    @classmethod
+    def for_dataclass(
+        cls,
+        kind: str,
+        record_type: type,
+        *,
+        key: str | Callable[[Any], str],
+        on: str | Callable[[Any], str],
+        owner: str | Callable[[Any], str],
+        steps: dict[str, Callable[[StepContext], Any]],
+        output: str | None = None,
+        set_owner: Callable[[Any, str], Any] | None = None,
+        derived: Callable[[Any], dict[str, str | int]] | None = None,
+        exclude: Iterable[str] = (),
+    ) -> "TeamSpec":
+        """Build a TeamSpec from dataclass field names without writing lambda boilerplate.
+
+        Any field name passed for ``key``, ``on``, or ``owner`` is automatically excluded
+        from ``facts_from()`` so identifiers and assignees never leak into rule postings.
+        ``output`` defaults to the final step in ``steps``.
+        """
+        if not is_dataclass(record_type):
+            raise TypeError(f"{record_type!r} must be a dataclass")
+        if not steps:
+            raise ValueError("steps must not be empty")
+        dc_field_names = {f.name for f in fields(record_type)}
+        auto_exclude: set[str] = set(exclude)
+
+        if isinstance(key, str):
+            if key not in dc_field_names:
+                raise ValueError(f"{record_type.__name__} has no field {key!r}")
+            key_field = key
+            key_of: Callable[[Any], str] = lambda r, _f=key_field: getattr(r, _f)
+            auto_exclude.add(key_field)
+        else:
+            key_of = key
+
+        if isinstance(on, str):
+            if on not in dc_field_names:
+                raise ValueError(f"{record_type.__name__} has no field {on!r}")
+            on_field = on
+            date_of: Callable[[Any], str] = lambda r, _f=on_field: getattr(r, _f)
+            auto_exclude.add(on_field)
+        else:
+            date_of = on
+
+        if isinstance(owner, str):
+            if owner in dc_field_names:
+                owner_field = owner
+                owner_of: Callable[[Any], str] = lambda r, _f=owner_field: getattr(r, _f)
+                auto_exclude.add(owner_field)
+                if set_owner is None:
+                    set_owner = lambda r, new_owner, _f=owner_field: replace(r, **{_f: new_owner})
+            else:
+                static_owner = owner
+                owner_of = lambda r, _o=static_owner: _o
+                if set_owner is None:
+                    set_owner = lambda r, _new_owner: r
+        else:
+            owner_of = owner
+            if set_owner is None:
+                set_owner = lambda r, _new_owner: r
+
+        out_name = output if output is not None else next(reversed(steps))
+        return cls(
+            kind=kind,
+            record_type=record_type,
+            key_of=key_of,
+            date_of=date_of,
+            owner_of=owner_of,
+            set_owner=set_owner,
+            output=out_name,
+            steps=steps,
+            derived_facts=derived,
+            exclude_fields=frozenset(auto_exclude),
+        )
 
 
 class Adapter:
@@ -701,6 +938,37 @@ class Adapter:
         self._by_kind[spec.kind] = spec
         self._by_type[spec.record_type] = spec
         self._pipelines[spec.kind] = _Pipeline(spec.output, spec.steps)
+
+    def bind(
+        self,
+        kind: str,
+        record_type: type,
+        *,
+        key: str | Callable[[Any], str],
+        on: str | Callable[[Any], str],
+        owner: str | Callable[[Any], str],
+        steps: dict[str, Callable[[StepContext], Any]],
+        output: str | None = None,
+        set_owner: Callable[[Any, str], Any] | None = None,
+        derived: Callable[[Any], dict[str, str | int]] | None = None,
+        exclude: Iterable[str] = (),
+    ) -> "Adapter":
+        """Register a dataclass workflow in one declarative call and return self."""
+        self.register(
+            TeamSpec.for_dataclass(
+                kind,
+                record_type,
+                key=key,
+                on=on,
+                owner=owner,
+                steps=steps,
+                output=output,
+                set_owner=set_owner,
+                derived=derived,
+                exclude=exclude,
+            )
+        )
+        return self
 
     def replace_steps(self, kind: str, updates: dict[str, Callable[[StepContext], Any]]) -> None:
         self._pipelines[kind].replace_steps(updates)
@@ -750,27 +1018,45 @@ class Adapter:
         return p
 
     def draft(self, key: str) -> TypedRender:
-        proposal = self.db.get(key)
+        p_key, kind, event_day, owner, _version, verdict, closed = self.db._proposal_meta(key)
         if key not in self._records:
             raise KeyError(f"{key}: domain record not attached; call attach() after restart")
-        return self._pipelines[proposal.case.kind].render(
-            self._records[key], proposal, proposal.verdict, remember=True
+        return self._pipelines[kind].render_meta(
+            self._records[key],
+            key=p_key,
+            on=event_day,
+            owner=owner,
+            closed=closed,
+            verdict=verdict,
+            remember=True,
         )
 
     def preview(self, rules, today: str | None = None) -> tuple[Preview, dict[str, TypedRender]]:
         plan = self.db.preview(rules, today)
+        if not plan.changes:
+            return plan, {}
+        meta_by_key = self.db._proposal_meta_many(c.key for c in plan.changes)
         rehearsed: dict[str, TypedRender] = {}
         for change in plan.changes:
-            proposal = self.db.get(change.key)
+            row = meta_by_key.get(change.key)
+            if row is None:
+                raise Stale("change and draft refer to different proposals")
+            p_key, kind, event_day, owner, version, verdict, closed = row
             if (
-                proposal.case.key != change.key
-                or proposal.case.owner != change.owner
-                or proposal.version != change.version
-                or proposal.verdict != change.before
+                p_key != change.key
+                or owner != change.owner
+                or version != change.version
+                or verdict != change.before
             ):
                 raise Stale("change and draft refer to different proposals")
-            rehearsed[change.key] = self._pipelines[proposal.case.kind].render(
-                self._records[change.key], proposal, change.after, remember=False
+            rehearsed[change.key] = self._pipelines[kind].render_meta(
+                self._records[change.key],
+                key=p_key,
+                on=event_day,
+                owner=owner,
+                closed=closed,
+                verdict=change.after,
+                remember=False,
             )
         return plan, rehearsed
 

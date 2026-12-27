@@ -246,6 +246,37 @@ class Ledger:
             raise KeyError(key)
         return _proposal(row)
 
+    def _proposal_meta(self, key):
+        row = self._db.execute(
+            "SELECT key, kind, event_day, owner, version, verdict, closed FROM work WHERE key=?",
+            (label(key),),
+        ).fetchone()
+        if row is None:
+            raise KeyError(key)
+        v = json.loads(row["verdict"])
+        verdict = Verdict(v["outcome"], v["reason"], tuple(v["rules"]), tuple(v["missing"]))
+        return (row["key"], row["kind"], row["event_day"], row["owner"], row["version"], verdict, bool(row["closed"]))
+
+    def _proposal_meta_many(self, keys):
+        key_list = [label(k) for k in keys]
+        if not key_list:
+            return {}
+        out = {}
+        # Chunk below SQLite's default 999 bind parameter limit.
+        for start in range(0, len(key_list), 500):
+            chunk = key_list[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self._db.execute(
+                f"SELECT key, kind, event_day, owner, version, verdict, closed FROM work WHERE key IN ({placeholders})",
+                chunk,
+            ):
+                v = json.loads(row["verdict"])
+                verdict = Verdict(v["outcome"], v["reason"], tuple(v["rules"]), tuple(v["missing"]))
+                out[row["key"]] = (
+                    row["key"], row["kind"], row["event_day"], row["owner"], row["version"], verdict, bool(row["closed"])
+                )
+        return out
+
     def pending(self):
         return tuple(_proposal(r) for r in self._db.execute(
             "SELECT * FROM work WHERE closed=0 ORDER BY key"
