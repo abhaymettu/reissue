@@ -40,11 +40,13 @@ class MatchedThresholdTests(unittest.TestCase):
     def test_static_maintenance_and_small_paired_benchmark(self):
         static_m = measure_static_maintenance()
         self.assertEqual(static_m["manual_dependency_sites"]["reissue_native"], 0)
+        self.assertLess(static_m["per_workflow_and_coordinator_loc"]["reissue_native"]["team2_marketing"], 35)
         self.assertGreater(static_m["shared_engine_loc_team_must_build_and_own"]["rival_matched_range_diff_extension"], 50)
         self.assertGreater(static_m["shared_engine_loc_team_must_build_and_own"]["rival_matched_total_shared_engine"], 450)
 
-        # Paired run on disk verifies identical candidate counts and valid paired stats
+        # Paired run on disk verifies identical candidate counts, real broad cutover, and valid paired stats
         paired = run_paired_benchmark(count=200, rounds=2, work_rounds=0, on_disk=True)
+        self.assertGreaterEqual(paired["changes_by_cutover"]["M4c_broad_nearly_everyone"], 130)
         self.assertEqual(
             paired["post_setup_total_steps"]["reissue_native"],
             paired["post_setup_total_steps"]["rival_matched_manual_deps"],

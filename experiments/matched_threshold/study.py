@@ -116,6 +116,9 @@ def reissue_mkt_spec(meter: StepMeter, *, work_rounds: int = 0) -> TeamSpec:
     )
 
 
+# --- REISSUE FACADE ---
+
+
 def _to_reissue_rules(specs: tuple[SpecRule, ...]) -> tuple[Rule, ...]:
     return tuple(
         Rule(r.key, r.kind, r.outcome, dict(r.when), r.start, r.end, r.priority, r.since, r.until)
@@ -277,9 +280,15 @@ POL_M1 = (*POL_V3, VENDOR_UNVERIFIED, AGENCY_NO_MSA)
 POL_M2 = (*POL_M1, AI_SUBPROCESSOR)
 POL_M4 = (*_base_specs(750_000), EXPORT_FREEZE, PRIVACY_SAAS, VENDOR_UNVERIFIED, AGENCY_NO_MSA)
 POL_M4B = (*_base_specs(770_000), EXPORT_FREEZE, PRIVACY_SAAS, VENDOR_UNVERIFIED, AGENCY_NO_MSA)
-# Broad threshold cutover touching nearly every pending hardware PO + flipping marketing default!
+# Broad cutover touching nearly every pending PO across both teams:
+# lowers hardware auto-approve to $500 and VP threshold to $10k, and lowers
+# marketing auto-approve to $500 (plus changes large marketing to legal_hold).
 POL_M4C_BROAD = (
-    *_base_specs(5_000_000, 10_000_000),
+    SpecRule("hw-small", "hardware_po", "auto_approve", {"amount_cents": Range.below(50_000)}),
+    SpecRule("hw-mid", "hardware_po", "manager_signoff", {"amount_cents": Range(50_000, 999_999)}),
+    SpecRule("hw-large", "hardware_po", "vp_signoff", {"amount_cents": Range(low=1_000_000)}),
+    SpecRule("mkt-small", "marketing_po", "auto_approve", {"spend_cents": Range.below(50_000)}),
+    SpecRule("mkt-large", "marketing_po", "legal_hold", {"spend_cents": Range(low=50_000)}),
     EXPORT_FREEZE,
     PRIVACY_SAAS,
     VENDOR_UNVERIFIED,
@@ -703,10 +712,15 @@ def _paired_delta(a_samples: list[float], b_samples: list[float]) -> dict[str, f
 
 
 def _build_scaled_workload(count: int) -> list[HardwarePO | MarketingPO]:
+    """Build realistic two-team workload spanning all hardware and marketing amount tiers."""
     records = scaled_records(count)
-    for idx in range(0, min(count, 200), 25):
-        if isinstance(records[idx], HardwarePO):
-            records[idx] = replace(records[idx], amount_cents=760_000)
+    hw_amounts = (180_000, 340_000, 620_000, 1_400_000, 3_100_000)
+    hw_seen = 0
+    for idx, rec in enumerate(records):
+        if isinstance(rec, HardwarePO):
+            amt = 760_000 if (hw_seen % 150 == 17) else hw_amounts[hw_seen % len(hw_amounts)]
+            records[idx] = replace(rec, amount_cents=amt)
+            hw_seen += 1
     return records
 
 
@@ -737,10 +751,14 @@ def run_paired_benchmark(
         ("M1_preexisting_fields", POL_M1, None),
         ("M4_shift_5k_to_7_5k", POL_M4, None),
         ("M4b_narrow_shift_7_5k_to_7_7k", POL_M4B, None),
-        ("M4c_broad_shift_to_50k", POL_M4C_BROAD, None),
+        ("M4c_broad_nearly_everyone", POL_M4C_BROAD, None),
         ("E4_day_expire", POL_M4C_BROAD, DAY_EXPIRE),
     ]
     expected_changes = {label: len(oracle.approve(pol, day_arg)) for label, pol, day_arg in cutovers}
+    if expected_changes["M4c_broad_nearly_everyone"] < int(0.65 * count):
+        raise AssertionError(
+            f"broad cutover only touched {expected_changes['M4c_broad_nearly_everyone']} of {count} cases"
+        )
     restart_sample_keys = keys_all[:200]
 
     method_names = ("reissue_native", "rival_matched_whole_draft", "rival_matched_manual_deps")
@@ -804,7 +822,7 @@ def run_paired_benchmark(
                     if label in ("M4_shift_5k_to_7_5k", "M4b_narrow_shift_7_5k_to_7_7k"):
                         m4_w += dw
                         m4_c += dc
-                    elif label == "M4c_broad_shift_to_50k":
+                    elif label == "M4c_broad_nearly_everyone":
                         br_w += dw
                         br_c += dc
                     else:
