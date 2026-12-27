@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for coding agents working in this repository. Use only the files in this checkout and the user's request.
+Vacate keeps `reissue` as its Python package, import name and CLI command. Use only the files in this checkout and the user's request.
 
 ## Layout and entry points
 

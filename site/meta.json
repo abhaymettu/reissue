@@ -1,7 +1,8 @@
 {
   "kind": "project",
-  "title": "Reissue",
-  "gist": "When an operational rule changes while drafts are in flight, caching the pages an agent originally read misses a new exception. Reissue indexes open questions in SQLite, previews and atomically approves policy cutovers, and tracks Python step dependencies automatically.",
+  "title": "Vacate",
+  "slug": "reissue",
+  "gist": "When an operational rule changes while drafts are in flight, caching the pages an agent originally read misses a new exception. Vacate indexes open questions in SQLite, previews and atomically approves policy cutovers, and tracks Python step dependencies automatically.",
   "summary": "Zero-dependency Python and SQLite library for previewing, approving, and repairing open decisions when operational policies change.",
   "repo": "https://github.com/abhaymettu/reissue",
   "hero_image": {

@@ -1,6 +1,6 @@
 # Local API
 
-Reissue exposes two layers over the same SQLite ledger:
+Vacate exposes two layers over the same SQLite ledger:
 
 1. **`Adapter`** — bind preexisting typed Python dataclasses and step functions across one or more teams (`app.bind(...)`), project facts automatically (`facts_from`), track step reads without manual dependency keys, and rehearse policy cutovers before approval.
 2. **`Ledger`** — the lower-level versioned SQLite engine (`Case`, `Rule`, `Range`, `preview`, `approve`, `finish`, `history`) for custom integrations or cross-language workers via the `reissue` CLI.

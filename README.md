@@ -1,8 +1,10 @@
-# Reissue
+<a name="reissue"></a>
 
-**Change one operational rule and preview, approve, and repair every open decision it affects—without migrating cases or hand-maintaining invalidation keys.**
+# Vacate
 
-Reissue is a zero-dependency Python 3.11+ library and CLI backed by SQLite. Reach for it when agents or services have drafts in flight and a policy exception, threshold shift, or expiry arrives before those actions finish.
+**A storm waiver turns a travel credit into a refund while the reply is still a draft.** Which other open decisions need to change?
+
+Vacate (formerly Reissue) lets you preview the affected drafts, approve the change once and reject attempts to finish an outdated draft. It runs on Python 3.11+ and SQLite with no third-party dependencies.
 
 [Quickstart](#quickstart) · [Python API](docs/interface.md) · [Results](docs/results.md) · [License](#license)
 
@@ -17,7 +19,7 @@ One new storm waiver arrives while four cancellations sit in the ledger. Complet
 
 ## How it works
 
-**Index the open question, not the pages read.** Saving documents an agent consulted misses a newly added exception. Reissue indexes open case facts (exact strings, `StrEnum` subtypes, and signed 64-bit integer `Range` bounds) alongside missing-fact shapes, running `27.4×` faster than full replay on seven narrow edits in a [10,000-case synthetic ledger](docs/results.md).
+**Index the open question, not the pages read.** Saving documents an agent consulted misses a newly added exception. Vacate indexes open case facts (exact strings, `StrEnum` subtypes, and signed 64-bit integer `Range` bounds) alongside missing-fact shapes, running `27.4×` faster than full replay on seven narrow edits in a [10,000-case synthetic ledger](docs/results.md).
 
 **Track step dependencies automatically.** Register preexisting frozen dataclasses across teams with `Adapter.bind(...)` and let steps read `ctx.record` directly. Across three heterogeneous workflows (1,200 open records), `Adapter.bind` took **29 LOC** of client code with **0 manual dependency branches** versus **155 LOC** and **11 counted conditional branches** for a matched explicit-dependency rival, with **0 observed stale drafts** in the benchmark ([details](docs/results.md)).
 
@@ -25,7 +27,7 @@ One new storm waiver arrives while four cancellations sit in the ledger. Complet
 
 ## Quickstart
 
-Requires Python 3.11+ and SQLite (bundled with Python). No third-party packages, accounts, or network access are needed.
+The CLI command is still `reissue`, and Python code still uses `import reissue`. The example runs offline from the checkout.
 
 ```sh
 git clone https://github.com/abhaymettu/reissue.git
@@ -45,7 +47,7 @@ TBD-2 preview  Held for review. Missing origin.
 JFK-5 unchanged  We can offer you $218.40 in travel credit for your next flight.
 ```
 
-To install the library and `reissue` CLI into a virtual environment, run `python3 -m pip install .` and `reissue demo`.
+In a virtual environment, run `python3 -m pip install .` to install the library and CLI. Then try `reissue demo`.
 
 ### Connect your own dataclasses
 
@@ -94,7 +96,7 @@ before: [manager] US $4200.00 (alice)
 preview: [cfo] US $4200.00 (alice) reused: ('summary',)
 ```
 
-Reissue enforces its stale-action boundary at the SQLite transaction. It does not intercept external payments or side effects executed outside `finish()`, and it does not parse arbitrary English prose—rules use the [Python API](docs/interface.md) or the [structured Markdown/JSON policy format](docs/sources.md).
+Vacate enforces its stale-action boundary at the SQLite transaction. It does not intercept external payments or side effects executed outside `finish()`, and it does not parse arbitrary English prose—rules use the [Python API](docs/interface.md) or the [structured Markdown/JSON policy format](docs/sources.md).
 
 <details>
 <summary>Record contract, storage, and performance trade-offs</summary>

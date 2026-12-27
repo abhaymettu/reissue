@@ -1,6 +1,6 @@
 # Reusing a calculation
 
-Each worker defines pure Python steps. A step reads a case fact, the selected outcome, or another step's result. Reissue records those reads as the step runs. The worker supplies the business logic. It does not write invalidation rules.
+Each worker defines pure Python steps. A step reads a case fact, the selected outcome, or another step's result. Vacate records those reads as the step runs. The worker supplies the business logic. It does not write invalidation rules.
 
 ```python
 from reissue import Workflow
@@ -36,6 +36,6 @@ See [the complete example](../examples/rehearse.py) for a worker that validates 
 
 ## Contract
 
-Use one workflow instance per trusted worker, ledger and recipe version. Only read changing inputs through the supplied context. Keep steps deterministic, with no external calls, side effects, mutable globals or dependence on the current time. Let child errors propagate. Reissue cannot discover hidden inputs. When code changes, construct a new workflow.
+Use one workflow instance per trusted worker, ledger and recipe version. Only read changing inputs through the supplied context. Keep steps deterministic, with no external calls, side effects, mutable globals or dependence on the current time. Let child errors propagate. Vacate cannot discover hidden inputs. When code changes, construct a new workflow.
 
 The cache lives in process memory. Call `desk.forget(key)` to release it when a case finishes or the worker loses access. Only ledger proposals and history survive restart. A second worker can use facts saved in the ledger or recalculate from its own recipe. The approval binds the policy and proposal changes. It does not sign the generated text or verify worker code.
