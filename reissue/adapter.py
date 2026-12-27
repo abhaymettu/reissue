@@ -10,6 +10,28 @@ from .ledger import Ledger, Preview, Proposal, Stale
 from .model import INT64_MAX, INT64_MIN, Case, Rule, Verdict
 
 _MISSING = object()
+_SCALAR_TYPES = frozenset({str, int, bool, tuple, float, type(None)})
+
+# Type-dispatch caches avoid repeated dataclasses.fields() / ABC Mapping checks.
+# 0 = plain/unwrapped, 1 = dataclass, 2 = Mapping.
+_KIND_CACHE: dict[type, int] = {t: 0 for t in _SCALAR_TYPES}
+_KIND_CACHE[dict] = 2
+_DC_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _type_kind(cls: type) -> int:
+    kind = _KIND_CACHE.get(cls)
+    if kind is not None:
+        return kind
+    if is_dataclass(cls):
+        kind = 1
+        _DC_FIELDS[cls] = tuple(f.name for f in fields(cls))
+    elif issubclass(cls, Mapping):
+        kind = 2
+    else:
+        kind = 0
+    _KIND_CACHE[cls] = kind
+    return kind
 
 
 def _strict_eq(a: Any, b: Any) -> bool:
@@ -38,28 +60,32 @@ def facts_from(
     def walk(value: Any, prefix: str) -> None:
         if value is None or prefix in exclude:
             return
-        if isinstance(value, bool):
-            if prefix:
-                facts[prefix] = "true" if value else "false"
+        t = type(value)
+        if t is str:
+            if prefix and value and not value[0].isspace() and not value[-1].isspace() and "\0" not in value:
+                facts[prefix] = value
             return
-        if type(value) is int:
+        if t is int:
             if not INT64_MIN <= value <= INT64_MAX:
                 raise ValueError(f"{prefix}: integer {value} outside signed 64-bit range")
             if prefix:
                 facts[prefix] = value
             return
-        if isinstance(value, str):
-            stripped = value.strip()
-            if prefix and stripped and stripped == value and "\0" not in value:
-                facts[prefix] = value
+        if t is bool:
+            if prefix:
+                facts[prefix] = "true" if value else "false"
             return
-        if is_dataclass(value) and not isinstance(value, type):
-            for f in fields(value):
-                walk(getattr(value, f.name), f"{prefix}.{f.name}" if prefix else f.name)
+        if t in _SCALAR_TYPES:
             return
-        if isinstance(value, Mapping):
+        kind = _KIND_CACHE.get(t)
+        if kind is None:
+            kind = _type_kind(t)
+        if kind == 1:
+            for name in _DC_FIELDS[t]:
+                walk(getattr(value, name), f"{prefix}.{name}" if prefix else name)
+        elif kind == 2:
             for k, v in value.items():
-                if isinstance(k, str) and k.strip() and k == k.strip() and "\0" not in k:
+                if type(k) is str and k and not k[0].isspace() and not k[-1].isspace() and "\0" not in k:
                     walk(v, f"{prefix}.{k}" if prefix else k)
 
     walk(obj, "")
@@ -75,72 +101,162 @@ def _resolve_path(root: Any, path: tuple[str, ...]) -> Any:
     for part in path:
         if cur is None:
             return _MISSING
-        if isinstance(cur, Mapping):
-            if part not in cur:
+        t = type(cur)
+        if t is dict:
+            cur = cur.get(part, _MISSING)
+            if cur is _MISSING:
                 return _MISSING
-            cur = cur[part]
-        elif hasattr(cur, part):
-            cur = getattr(cur, part)
         else:
-            return _MISSING
+            kind = _KIND_CACHE.get(t)
+            if kind is None:
+                kind = _type_kind(t)
+            if kind == 2:
+                cur = cur.get(part, _MISSING)
+                if cur is _MISSING:
+                    return _MISSING
+            else:
+                cur = getattr(cur, part, _MISSING)
+                if cur is _MISSING:
+                    return _MISSING
     return cur
 
 
-def _wrap(val: Any, path: tuple[str, ...], rec: Callable[[tuple], None]) -> Any:
-    if is_dataclass(val) and not isinstance(val, type):
-        return _TrackedView(val, path, rec)
-    if isinstance(val, Mapping):
-        return _TrackedMapping(val, path, rec)
-    return val
-
-
 class _TrackedMapping:
-    __slots__ = ("_data", "_path", "_rec")
+    __slots__ = ("_data", "_path", "_rec", "_seen")
 
-    def __init__(self, data: Mapping[str, Any], path: tuple[str, ...], rec: Callable[[tuple], None]):
+    def __init__(
+        self,
+        data: Mapping[str, Any],
+        path: tuple[str, ...],
+        rec: Callable[[tuple], None],
+        seen: set[tuple],
+    ):
         self._data = data
         self._path = path
         self._rec = rec
+        self._seen = seen
+
+    def _record_key(self, key: str, raw: Any) -> None:
+        sig = ("key", self._path, key)
+        if sig not in self._seen:
+            self._seen.add(sig)
+            self._rec(("key", self._path, key, raw))
 
     def get(self, key: str, default: Any = None) -> Any:
         raw = self._data.get(key, _MISSING)
-        self._rec(("key", self._path, key, raw))
-        return default if raw is _MISSING else _wrap(raw, (*self._path, key), self._rec)
+        self._record_key(key, raw)
+        if raw is _MISSING:
+            return default
+        t = type(raw)
+        if t in _SCALAR_TYPES:
+            return raw
+        kind = _KIND_CACHE.get(t)
+        if kind is None:
+            kind = _type_kind(t)
+        if kind == 1:
+            return _TrackedView(raw, (*self._path, key), self._rec, self._seen)
+        if kind == 2:
+            return _TrackedMapping(raw, (*self._path, key), self._rec, self._seen)
+        return raw
 
     def __getitem__(self, key: str) -> Any:
         raw = self._data.get(key, _MISSING)
-        self._rec(("key", self._path, key, raw))
+        self._record_key(key, raw)
         if raw is _MISSING:
             raise KeyError(key)
-        return _wrap(raw, (*self._path, key), self._rec)
+        t = type(raw)
+        if t in _SCALAR_TYPES:
+            return raw
+        kind = _KIND_CACHE.get(t)
+        if kind is None:
+            kind = _type_kind(t)
+        if kind == 1:
+            return _TrackedView(raw, (*self._path, key), self._rec, self._seen)
+        if kind == 2:
+            return _TrackedMapping(raw, (*self._path, key), self._rec, self._seen)
+        return raw
 
     def __contains__(self, key: object) -> bool:
         present = key in self._data
-        self._rec(("has", self._path, key, present))
+        sig = ("has", self._path, key)
+        if sig not in self._seen:
+            self._seen.add(sig)
+            self._rec(("has", self._path, key, present))
         return present
 
 
 class _TrackedView:
-    __slots__ = ("_obj", "_path", "_rec")
+    __slots__ = ("_t_obj", "_t_path", "_t_rec", "_t_seen", "_t_children")
 
-    def __init__(self, obj: Any, path: tuple[str, ...], rec: Callable[[tuple], None]):
-        object.__setattr__(self, "_obj", obj)
-        object.__setattr__(self, "_path", path)
-        object.__setattr__(self, "_rec", rec)
+    def __init__(
+        self,
+        obj: Any,
+        path: tuple[str, ...],
+        rec: Callable[[tuple], None],
+        seen: set[tuple],
+    ):
+        object.__setattr__(self, "_t_obj", obj)
+        object.__setattr__(self, "_t_path", path)
+        object.__setattr__(self, "_t_rec", rec)
+        object.__setattr__(self, "_t_seen", seen)
+        object.__setattr__(self, "_t_children", None)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("tracked record view is read-only")
 
     def __getattr__(self, name: str) -> Any:
-        obj = object.__getattribute__(self, "_obj")
-        path = object.__getattribute__(self, "_path")
-        rec = object.__getattribute__(self, "_rec")
-        val = getattr(obj, name)
+        children = self._t_children
+        if children is not None:
+            cached = children.get(name)
+            if cached is not None:
+                return cached
+        val = getattr(self._t_obj, name)
+        path = self._t_path
+        t = type(val)
+        if t in _SCALAR_TYPES:
+            child = (*path, name)
+            sig = ("a", child)
+            seen = self._t_seen
+            if sig not in seen:
+                seen.add(sig)
+                n = len(child)
+                if n == 1:
+                    self._t_rec(("a1", name, val))
+                elif n == 2:
+                    self._t_rec(("a2", child[0], name, val))
+                else:
+                    self._t_rec(("attr", child, val))
+            return val
+        kind = _KIND_CACHE.get(t)
+        if kind is None:
+            kind = _type_kind(t)
         child = (*path, name)
-        wrapped = _wrap(val, child, rec)
-        if wrapped is val:
-            rec(("attr", child, val))
-        return wrapped
+        if kind == 1:
+            wrapped = _TrackedView(val, child, self._t_rec, self._t_seen)
+            if children is None:
+                children = {}
+                object.__setattr__(self, "_t_children", children)
+            children[name] = wrapped
+            return wrapped
+        if kind == 2:
+            wrapped = _TrackedMapping(val, child, self._t_rec, self._t_seen)
+            if children is None:
+                children = {}
+                object.__setattr__(self, "_t_children", children)
+            children[name] = wrapped
+            return wrapped
+        sig = ("a", child)
+        seen = self._t_seen
+        if sig not in seen:
+            seen.add(sig)
+            n = len(child)
+            if n == 1:
+                self._t_rec(("a1", name, val))
+            elif n == 2:
+                self._t_rec(("a2", child[0], name, val))
+            else:
+                self._t_rec(("attr", child, val))
+        return val
 
 
 @dataclass(frozen=True)
@@ -152,6 +268,8 @@ class _StepTrace:
 
 class StepContext:
     """Typed context passed to each step. Tracks record, metadata, and step reads."""
+
+    __slots__ = ("record", "_meta", "_step")
 
     def __init__(self, record_view: Any, meta_reader: Callable[[str], Any], step_reader: Callable[[str], Any]):
         self.record = record_view
@@ -227,7 +345,7 @@ class _Pipeline:
             "rules": verdict.rules,
             "reason": verdict.reason,
         }
-        previous = self._cache.get(proposal.case.key, {})
+        previous = self._cache.get(proposal.case.key)
         current: dict[str, _StepTrace] = {}
         active: set[str] = set()
         ran: list[str] = []
@@ -235,48 +353,129 @@ class _Pipeline:
 
         def valid(entry: tuple) -> bool:
             kind = entry[0]
+            if kind == "a1":
+                cur = getattr(record, entry[1], _MISSING)
+                old = entry[2]
+                return cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)
+            if kind == "a2":
+                c1 = getattr(record, entry[1], _MISSING)
+                if c1 is _MISSING or c1 is None:
+                    cur = _MISSING
+                elif type(c1) is dict:
+                    cur = c1.get(entry[2], _MISSING)
+                else:
+                    cur = getattr(c1, entry[2], _MISSING)
+                old = entry[3]
+                return cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)
+            if kind == "meta":
+                cur = meta[entry[1]]
+                old = entry[2]
+                return cur is old or (type(cur) is type(old) and cur == old)
+            if kind == "step":
+                cur = visit(entry[1])
+                old = entry[2]
+                return cur is old or (type(cur) is type(old) and cur == old)
             if kind == "attr":
                 return _strict_eq(_resolve_path(record, entry[1]), entry[2])
             if kind == "key":
-                m = _resolve_path(record, entry[1])
-                cur = m.get(entry[2], _MISSING) if isinstance(m, Mapping) else _MISSING
+                path = entry[1]
+                m = getattr(record, path[0], _MISSING) if len(path) == 1 else _resolve_path(record, path)
+                if type(m) is dict:
+                    cur = m.get(entry[2], _MISSING)
+                elif m is _MISSING or m is None:
+                    cur = _MISSING
+                else:
+                    k = _KIND_CACHE.get(type(m))
+                    if k is None:
+                        k = _type_kind(type(m))
+                    cur = m.get(entry[2], _MISSING) if k == 2 else _MISSING
                 return _strict_eq(cur, entry[3])
             if kind == "has":
-                m = _resolve_path(record, entry[1])
-                return ((entry[2] in m) if isinstance(m, Mapping) else False) is entry[3]
-            if kind == "meta":
-                return _strict_eq(meta[entry[1]], entry[2])
-            if kind == "step":
-                return _strict_eq(visit(entry[1]), entry[2])
+                path = entry[1]
+                m = getattr(record, path[0], _MISSING) if len(path) == 1 else _resolve_path(record, path)
+                if type(m) is dict:
+                    return (entry[2] in m) is entry[3]
+                if m is _MISSING or m is None:
+                    return False is entry[3]
+                k = _KIND_CACHE.get(type(m))
+                if k is None:
+                    k = _type_kind(type(m))
+                return ((entry[2] in m) if k == 2 else False) is entry[3]
             raise ValueError(f"unknown read kind {kind!r}")
 
         def visit(name: str) -> Any:
-            if name in current:
-                return current[name].result
+            hit = current.get(name)
+            if hit is not None:
+                return hit.result
             if name in active:
                 raise ValueError(f"cyclic pipeline at {name}")
-            if name not in self._steps:
+            fn = self._steps.get(name)
+            if fn is None:
                 raise ValueError(f"unknown step {name}")
             active.add(name)
             try:
-                fn = self._steps[name]
-                trace = previous.get(name)
-                if trace is not None and trace.fn is fn and all(valid(r) for r in trace.reads):
+                trace = previous.get(name) if previous is not None else None
+                reusable = trace is not None and trace.fn is fn
+                if reusable:
+                    for entry in trace.reads:
+                        kind = entry[0]
+                        if kind == "a1":
+                            cur = getattr(record, entry[1], _MISSING)
+                            old = entry[2]
+                            if not (cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)):
+                                reusable = False
+                                break
+                        elif kind == "a2":
+                            c1 = getattr(record, entry[1], _MISSING)
+                            if c1 is _MISSING or c1 is None:
+                                cur = _MISSING
+                            elif type(c1) is dict:
+                                cur = c1.get(entry[2], _MISSING)
+                            else:
+                                cur = getattr(c1, entry[2], _MISSING)
+                            old = entry[3]
+                            if not (cur is old or (cur is not _MISSING and type(cur) is type(old) and cur == old)):
+                                reusable = False
+                                break
+                        elif kind == "meta":
+                            cur = meta[entry[1]]
+                            old = entry[2]
+                            if not (cur is old or (type(cur) is type(old) and cur == old)):
+                                reusable = False
+                                break
+                        elif kind == "step":
+                            cur = visit(entry[1])
+                            old = entry[2]
+                            if not (cur is old or (type(cur) is type(old) and cur == old)):
+                                reusable = False
+                                break
+                        elif not valid(entry):
+                            reusable = False
+                            break
+                if reusable:
                     reused.append(name)
                 else:
                     reads: list[tuple] = []
+                    seen: set[tuple] = set()
+                    append = reads.append
 
                     def read_meta(field_name: str) -> Any:
                         val = meta[field_name]
-                        reads.append(("meta", field_name, val))
+                        sig = ("meta", field_name)
+                        if sig not in seen:
+                            seen.add(sig)
+                            append(("meta", field_name, val))
                         return val
 
                     def read_step(dep_name: str) -> Any:
                         val = visit(dep_name)
-                        reads.append(("step", dep_name, val))
+                        sig = ("step", dep_name)
+                        if sig not in seen:
+                            seen.add(sig)
+                            append(("step", dep_name, val))
                         return val
 
-                    ctx = StepContext(_TrackedView(record, (), reads.append), read_meta, read_step)
+                    ctx = StepContext(_TrackedView(record, (), append, seen), read_meta, read_step)
                     trace = _StepTrace(fn=fn, result=fn(ctx), reads=tuple(reads))
                     ran.append(name)
                 current[name] = trace
